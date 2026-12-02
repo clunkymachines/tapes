@@ -1,19 +1,19 @@
-# Moteur d’inférence local pour Tapes
+# Local inference engine for Tapes
 
-Statut — décision pour le prototype de la v0.1. La validation de la distribution, du mode `auto` et de la qualité en conditions de réunion reste ouverte.
+Status — decision for the v0.1 prototype. Distribution, `auto` mode, and meeting-quality validation remain open.
 
-## Décision
+## Decision
 
-Intégrer Parakeet TDT 0.6B v3 avec `parakeet-rs` 0.4.4 et Burn comme premier moteur ASR. CPU et wgpu/Vulkan sont disponibles dans le même exécutable. Conserver Nemotron-3 Sortformer comme candidat de diarisation derrière une interface séparée. Le choix du backend se fera indépendamment pour chaque étape.
+Integrate Parakeet TDT 0.6B v3 with `parakeet-rs` 0.4.4 and Burn as the first ASR engine. CPU and wgpu/Vulkan are available in the same executable. Keep Nemotron-3 Sortformer as a diarization candidate behind a separate interface. Select the backend independently for each stage.
 
-Sur le Ryzen 7 7840U et le Radeon 780M, les deux backends ont transcrit le français et l’anglais. Sur 62,5 s de voix humaines, la médiane de trois passages après échauffement est de 10,33 s sur CPU et 3,60 s sous Vulkan. Les deux backends reproduisent les 167 mots de référence après normalisation. Vulkan a pris 4,00 s au chargement et 33,66 s au premier passage de ce lancement, contre 0,14 s et 13,36 s sur CPU. Les mesures d’un seul lancement ne fixent pas un seuil universel de bascule.
+On the Ryzen 7 7840U and Radeon 780M, both backends transcribed French and English. On 62.5 seconds of human speech, the median of three runs after warm-up was 10.33 seconds on CPU and 3.60 seconds on Vulkan. Both backends reproduced all 167 reference words after normalization. Vulkan took 4.00 seconds to load and 33.66 seconds on the first run in this invocation, compared with 0.14 and 13.36 seconds on CPU. Measurements from a single invocation do not establish a universal switching threshold.
 
-Sortformer a conservé trois identifiants stables sur neuf tours de voix humaines et n’a renvoyé aucun intervalle simultané dans le mélange utilisé. L’évaluation du chevauchement sur une fixture annotée au niveau parole et la qualité sur une réunion restent des critères de validation du candidat. [Détails des mesures et des fixtures](../m0.md)
+Sortformer kept three stable speaker IDs across nine human speech turns and returned no overlapping intervals for the test mix. Overlap evaluation on a speech-annotated fixture and quality on an actual meeting remain validation criteria for this candidate. [Measurement and fixture details](../m0.md)
 
-## Conséquences pour l’implémentation
+## Implementation consequences
 
-- Utiliser le CPU comme profil sûr avant le premier benchmark. Choisir Vulkan quand un profil validé sur la machine montre un bénéfice, en tenant compte du coût de démarrage et de la taille de l’entrée. Les mesures du pipeline complet détermineront les seuils.
-- Exécuter chaque étape d’inférence dans un processus du même binaire avec une échéance de démarrage et une surveillance de progression. Un essai sans ICD Vulkan a été interrompu par le watchdog à 30 s. En `auto`, un refus, un crash ou une échéance GPU déclenche une seule reprise CPU de l’étape interrompue. En mode Vulkan demandé explicitement, exposer l’échec au lieu de changer de backend.
-- Vérifier l’API effective et l’identifiant physique avant de comptabiliser un résultat Vulkan. Le chemin BurnWgpu de `parakeet-rs` demande un backend wgpu automatique. CubeCL sait sélectionner par type et index, mais peut examiner OpenGL ou un adaptateur logiciel si Vulkan est indisponible. Le produit doit imposer Vulkan et exclure les adaptateurs logiciels de cette voie. Vérifier si une API upstream permet de passer un dispositif épinglé, puis mesurer l’adaptation nécessaire avant de stabiliser `--device`.
-- Garder le chargement du GPU optionnel. Le même binaire a exécuté l’ASR CPU sans accès au GPU et avec le chargeur Vulkan masqué. Le prototype charge `libc`, `libm` et `libgcc_s` dynamiquement. Refaire le contrôle sur l’artefact produit avant distribution.
-- Épingler les poids examinés et auditer les droits de redistribution avant de publier. Garder ORT ou ggml comme solutions de repli d’implémentation si la qualité, la stabilité ou la mise en paquet de Burn ne tient pas sur les configurations prises en charge.
+- Use CPU as the safe profile before the first benchmark. Choose Vulkan when a profile validated on the machine shows a benefit, accounting for startup cost and input size. Full-pipeline measurements will determine the thresholds.
+- Run each inference stage in a process of the same binary, with a startup deadline and progress monitoring. A test without a Vulkan ICD was stopped by the watchdog after 30 seconds. In `auto` mode, a rejection, crash, or GPU timeout triggers one CPU retry of the interrupted stage. When Vulkan is explicitly requested, report the failure instead of switching backends.
+- Verify the effective API and physical device ID before counting a Vulkan result. The BurnWgpu path in `parakeet-rs` requests an automatic wgpu backend. CubeCL can select by type and index, but may consider OpenGL or a software adapter when Vulkan is unavailable. The product must require Vulkan and exclude software adapters from this path. Check whether an upstream API accepts a pinned device, then assess the required adaptation before stabilizing `--device`.
+- Keep GPU loading optional. The same binary ran CPU ASR without GPU access and with the Vulkan loader hidden. The prototype dynamically loads `libc`, `libm`, and `libgcc_s`. Repeat this check on the release artifact before distribution.
+- Pin the reviewed weights and audit redistribution rights before publishing. Keep ORT or ggml as implementation alternatives if Burn's quality, stability, or packaging does not hold on supported configurations.
