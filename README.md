@@ -37,10 +37,11 @@ CPU transcription is available by default. Vulkan acceleration can be requested 
 
 ```sh
 tapes doctor
+tapes models list
 tapes init
 ```
 
-`doctor` checks the local audio and transcription setup. `init` downloads and verifies the pinned transcription model. This download is explicit; once the model is installed, transcription can run offline.
+`doctor` checks the local audio and transcription setup. `models list` shows the pinned model and whether it is installed. `init` or `models fetch` downloads and verifies its files. The download is explicit; once the model is installed, transcription can run offline.
 
 ### Record and transcribe a meeting
 
@@ -91,7 +92,7 @@ make run
 make run doctor
 ```
 
-`make build` compiles the CLI and inference worker in release mode. `make run` displays help by default and builds the binaries if they are missing. Run a subcommand directly, for example `make run init` or `make run devices`. Pass options and values through `ARGS`, for example `make run init ARGS='--offline'`. Re-run `make build` after changing source code.
+`make build` compiles the CLI and inference worker in release mode. `make run` displays help by default and builds the binaries if they are missing. Run a subcommand directly, for example `make run init` or `make run devices`. For nested commands, pass the full command through `ARGS`, for example `make run ARGS='models list'`. Pass options and values through `ARGS`, for example `make run init ARGS='--offline'`. Re-run `make build` after changing source code.
 
 If PipeWire headers are installed outside standard system paths, use `.build/config.mk` for local build settings. The `.build/` directory is ignored by Git.
 

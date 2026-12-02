@@ -37,6 +37,11 @@ struct Cli {
 enum Action {
     /// Download or verify the pinned transcription model.
     Init(ModelArgs),
+    /// Inspect locally configured transcription models.
+    Models {
+        #[command(subcommand)]
+        command: ModelAction,
+    },
     /// List PipeWire sources and sinks.
     Devices {
         #[arg(long)]
@@ -67,6 +72,17 @@ enum Action {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum ModelAction {
+    /// List the pinned model and its local installation status.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch or verify the pinned model assets.
+    Fetch(ModelArgs),
 }
 
 #[derive(Args)]
@@ -501,6 +517,41 @@ fn doctor(json: bool) -> Result<()> {
     Ok(())
 }
 
+fn list_models(json: bool) -> Result<()> {
+    let path = models::directory(None)?;
+    let installed = models::available(&path);
+    let status = if installed {
+        "installed"
+    } else if path.exists() {
+        "incomplete"
+    } else {
+        "not installed"
+    };
+    if json {
+        return print_json(&serde_json::json!({"models": [{
+            "name": models::MODEL_NAME,
+            "revision": models::REVISION,
+            "status": status,
+            "path": path,
+        }]}));
+    }
+    println!("{}\t{}\t{}", models::MODEL_NAME, status, path.display());
+    Ok(())
+}
+
+fn fetch_model(args: ModelArgs, offline: bool) -> Result<()> {
+    let path = models::directory(args.model_dir.as_deref())?;
+    if !models::available(&path) && !offline {
+        eprintln!(
+            "Preparing Parakeet TDT FP32, about 2.55 GB, from Hugging Face ({}, CC BY 4.0)",
+            models::REVISION
+        );
+    }
+    models::install(&path, offline)?;
+    println!("{}", path.display());
+    Ok(())
+}
+
 fn print_json(value: &impl Serialize) -> Result<()> {
     println!("{}", serde_json::to_string(value)?);
     Ok(())
@@ -508,17 +559,11 @@ fn print_json(value: &impl Serialize) -> Result<()> {
 
 fn run(cli: Cli) -> Result<u8> {
     match cli.command {
-        Action::Init(args) => {
-            let path = models::directory(args.model_dir.as_deref())?;
-            if !models::available(&path) && !cli.offline {
-                eprintln!(
-                    "Preparing Parakeet TDT FP32, about 2.55 GB, from Hugging Face ({}, CC BY 4.0)",
-                    models::REVISION
-                );
-            }
-            models::install(&path, cli.offline)?;
-            println!("{}", path.display());
-        }
+        Action::Init(args) => fetch_model(args, cli.offline)?,
+        Action::Models { command } => match command {
+            ModelAction::List { json } => list_models(json)?,
+            ModelAction::Fetch(args) => fetch_model(args, cli.offline)?,
+        },
         Action::Devices { json } => devices(json)?,
         Action::Doctor { json } => doctor(json)?,
         Action::Record(args) => return record(args),
