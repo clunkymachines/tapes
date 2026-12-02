@@ -17,9 +17,11 @@ Tapes is a local-first meeting recorder and transcription CLI for Linux desktops
 - **Recoverable recordings:** raw audio is retained so WAV tracks can be rebuilt after an interrupted session.
 - **No account or hosted service:** Tapes runs as a command-line application in your Linux desktop session.
 
-> **Early preview:** Tapes is under active development. The current CLI supports foreground recording and local transcription, but long-call synchronization and speaker identification still need real-meeting validation. There are no packaged releases yet; use the developer setup below to build it from source.
+> **Early preview:** Tapes is under active development. The current CLI supports foreground recording and local transcription, but long-call synchronization and speaker identification still need real-meeting validation. Installable Linux releases are not available yet. The commands below show the intended user workflow once Tapes is installed; source build instructions are in [Developers](#developers).
 
-## Get started
+## Install and get started
+
+Tapes does not have a published Linux installer or release package yet. Once a release is available, install Tapes using the package or binary archive provided for that release, then run `tapes` from your terminal. Until then, building from source is a developer preview; see [Developers](#developers).
 
 ### Requirements
 
@@ -27,18 +29,15 @@ Tapes is a local-first meeting recorder and transcription CLI for Linux desktops
 - FFmpeg for audio conversion and transcription.
 - `curl` for the one-time model download.
 - About 2.6 GB of free space for the transcription model, plus space for recordings.
-- A Rust build environment to build the current source preview; see [Developers](#developers).
+- A Tapes Linux release installed on your system. Release packages are not available yet.
 
 CPU transcription is available by default. Vulkan acceleration can be requested on supported systems with a compatible Vulkan loader and driver; acceleration depends on the device and driver.
 
-### Build and prepare Tapes
-
-From a checkout of this repository:
+### Prepare Tapes
 
 ```sh
-make build
-make run doctor
-make run init
+tapes doctor
+tapes init
 ```
 
 `doctor` checks the local audio and transcription setup. `init` downloads and verifies the pinned transcription model. This download is explicit; once the model is installed, transcription can run offline.
@@ -46,22 +45,22 @@ make run init
 ### Record and transcribe a meeting
 
 ```sh
-make run ARGS='record "Project sync"'
+tapes record "Project sync"
 ```
 
-The recording runs in the foreground. Press **Ctrl+C** when the meeting ends, or run `make run stop` from another terminal in the same repository. Tapes saves the session under `~/Meetings/` and starts local transcription when recording stops.
+The recording runs in the foreground. Press **Ctrl+C** when the meeting ends, or run `tapes stop` from another terminal. Tapes saves the session under `~/Meetings/` and starts local transcription when recording stops.
 
 To capture audio without starting transcription automatically, add `--record-only`:
 
 ```sh
-make run ARGS='record "Project sync" --record-only'
+tapes record "Project sync" --record-only
 ```
 
 To choose devices, first list available PipeWire nodes, then pass the node names to `record`:
 
 ```sh
-make run devices
-make run ARGS='record "Project sync" --mic "Microphone node" --sink "Output node"'
+tapes devices
+tapes record "Project sync" --mic "Microphone node" --sink "Output node"
 ```
 
 Use `--mic-only` to record only the microphone. The system track captures all audio routed to the selected output, so let participants know before recording.
@@ -71,12 +70,12 @@ Use `--mic-only` to record only the microphone. The system track captures all au
 Each session contains separate `microphone.wav` and `system.wav` files, raw recoverable audio, and—after transcription—`transcript.md`, `transcript.json`, and `transcript.srt`.
 
 ```sh
-make run sessions
-make run status
-make run ARGS='transcribe /path/to/session --offline'
+tapes sessions
+tapes status
+tapes transcribe /path/to/session --offline
 ```
 
-For GPU inference on a supported Vulkan system, pass `--backend vulkan` to `record` or `transcribe`. To rebuild WAV files after an interrupted recording, use `make run ARGS='recover /path/to/session'`.
+For GPU inference on a supported Vulkan system, pass `--backend vulkan` to `record` or `transcribe`. To rebuild WAV files after an interrupted recording, use `tapes recover /path/to/session`.
 
 ## Developers
 
