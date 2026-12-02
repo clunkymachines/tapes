@@ -1,9 +1,10 @@
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     fs::File,
-    io::Write,
+    io::{Read, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -12,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Result, models};
+use crate::{Result, models, session};
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Backend {
@@ -30,18 +31,25 @@ impl Backend {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct WorkerResult {
     audio_seconds: f64,
     open_drm_render_nodes: Vec<PathBuf>,
     segments: Vec<WorkerSegment>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct WorkerSegment {
     start_seconds: f64,
     end_seconds: f64,
     text: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Checkpoint {
+    version: u32,
+    key: String,
+    result: WorkerResult,
 }
 
 #[derive(Serialize)]
@@ -205,6 +213,86 @@ fn transcribe_track(job: &Job<'_>, source: &Path, temp: &Path) -> Result<WorkerR
     Ok(result)
 }
 
+fn checkpoint_key(job: &Job<'_>, track: &str, source: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(b"tapes-transcript-checkpoint-v1\0");
+    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hash.update(track.as_bytes());
+    hash.update(models::MODEL_NAME.as_bytes());
+    hash.update(models::REVISION.as_bytes());
+    hash.update(job.backend.engine().as_bytes());
+    hash.update(job.threads.unwrap_or(0).to_le_bytes());
+    hash.update(job.model.canonicalize()?.to_string_lossy().as_bytes());
+    hash.update(job.worker.canonicalize()?.to_string_lossy().as_bytes());
+    for name in ["CUBECL_WGPU_DEFAULT_DEVICE", "VK_DRIVER_FILES"] {
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        if let Some(value) = env::var_os(name) {
+            hash.update(value.to_string_lossy().as_bytes());
+        }
+        hash.update([0]);
+    }
+    let mut input = File::open(source)?;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn load_checkpoint(path: &Path, key: &str) -> Result<Option<WorkerResult>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.file_type().is_file() {
+        eprintln!(
+            "Ignoring non-regular transcription checkpoint {}",
+            path.display()
+        );
+        return Ok(None);
+    }
+    let bytes = fs::read(path)?;
+    match serde_json::from_slice::<Checkpoint>(&bytes) {
+        Ok(checkpoint) if checkpoint.version == 1 && checkpoint.key == key => {
+            Ok(Some(checkpoint.result))
+        }
+        _ => {
+            eprintln!(
+                "Ignoring stale or invalid transcription checkpoint {}",
+                path.display()
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn save_checkpoint(path: &Path, key: String, result: &WorkerResult) -> Result<()> {
+    let bytes = serde_json::to_vec(&Checkpoint {
+        version: 1,
+        key,
+        result: WorkerResult {
+            audio_seconds: result.audio_seconds,
+            open_drm_render_nodes: result.open_drm_render_nodes.clone(),
+            segments: result
+                .segments
+                .iter()
+                .map(|segment| WorkerSegment {
+                    start_seconds: segment.start_seconds,
+                    end_seconds: segment.end_seconds,
+                    text: segment.text.clone(),
+                })
+                .collect(),
+        },
+    })?;
+    session::atomic_write(path, &bytes)
+}
+
 fn radeon_present() -> bool {
     fs::read_dir("/sys/class/drm")
         .into_iter()
@@ -235,6 +323,15 @@ pub fn check_outputs(output: &Path, force: bool) -> Result<()> {
 pub fn export(job: Job<'_>, tracks: &[(&str, &'static str, &'static str, PathBuf)]) -> Result<()> {
     check_outputs(job.output, job.force)?;
     let temporary = tempfile::tempdir_in(job.output)?;
+    let checkpoint_dir = job.output.join(".tapes-checkpoints");
+    session::private_dirs(&checkpoint_dir)?;
+    if !fs::symlink_metadata(&checkpoint_dir)?.file_type().is_dir() {
+        return Err(format!(
+            "checkpoint path is not a directory: {}",
+            checkpoint_dir.display()
+        )
+        .into());
+    }
     let mut trans = Transcript {
         schema_version: 1,
         session_id: job.session_id,
@@ -247,8 +344,17 @@ pub fn export(job: Job<'_>, tracks: &[(&str, &'static str, &'static str, PathBuf
         warnings: job.warnings.clone(),
     };
     for (label, track, speaker, path) in tracks {
-        eprintln!("Processing {label}…");
-        let result = transcribe_track(&job, path, temporary.path())?;
+        let checkpoint_path = checkpoint_dir.join(format!("{track}.json"));
+        let key = checkpoint_key(&job, track, path)?;
+        let result = if let Some(result) = load_checkpoint(&checkpoint_path, &key)? {
+            eprintln!("Reusing completed transcription for {label}.");
+            result
+        } else {
+            eprintln!("Processing {label}…");
+            let result = transcribe_track(&job, path, temporary.path())?;
+            save_checkpoint(&checkpoint_path, key, &result)?;
+            result
+        };
         let duration_ms = millis(result.audio_seconds);
         trans.duration_ms = trans.duration_ms.max(duration_ms);
         for item in result.segments {
@@ -382,4 +488,30 @@ fn subtitles(segments: &[Segment]) -> String {
         output.push('\n');
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_is_reused_only_for_matching_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mic.json");
+        let result = WorkerResult {
+            audio_seconds: 4.5,
+            open_drm_render_nodes: vec![PathBuf::from("/dev/dri/renderD128")],
+            segments: vec![WorkerSegment {
+                start_seconds: 0.25,
+                end_seconds: 1.5,
+                text: "A completed segment".into(),
+            }],
+        };
+
+        save_checkpoint(&path, "input-a".into(), &result).unwrap();
+        let cached = load_checkpoint(&path, "input-a").unwrap().unwrap();
+        assert_eq!(cached.audio_seconds, 4.5);
+        assert_eq!(cached.segments[0].text, "A completed segment");
+        assert!(load_checkpoint(&path, "input-b").unwrap().is_none());
+    }
 }
