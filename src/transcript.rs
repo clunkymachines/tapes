@@ -10,7 +10,7 @@ use std::{
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use crate::{Result, models, session};
@@ -223,8 +223,17 @@ fn checkpoint_key(job: &Job<'_>, track: &str, source: &Path) -> Result<String> {
     hash.update(job.backend.engine().as_bytes());
     hash.update(job.threads.unwrap_or(0).to_le_bytes());
     hash.update(job.model.canonicalize()?.to_string_lossy().as_bytes());
-    hash.update(job.worker.canonicalize()?.to_string_lossy().as_bytes());
-    for name in ["CUBECL_WGPU_DEFAULT_DEVICE", "VK_DRIVER_FILES"] {
+    let worker = job.worker.canonicalize()?;
+    hash.update(worker.to_string_lossy().as_bytes());
+    hash_file_stamp(&mut hash, &worker)?;
+    let executable = env::current_exe()?;
+    hash.update(executable.to_string_lossy().as_bytes());
+    hash_file_stamp(&mut hash, &executable)?;
+    for name in [
+        "RAYON_NUM_THREADS",
+        "CUBECL_WGPU_DEFAULT_DEVICE",
+        "VK_DRIVER_FILES",
+    ] {
         hash.update(name.as_bytes());
         hash.update([0]);
         if let Some(value) = env::var_os(name) {
@@ -242,6 +251,18 @@ fn checkpoint_key(job: &Job<'_>, track: &str, source: &Path) -> Result<String> {
         hash.update(&buffer[..count]);
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+fn hash_file_stamp(hash: &mut Sha256, path: &Path) -> Result<()> {
+    let metadata = fs::metadata(path)?;
+    hash.update(metadata.len().to_le_bytes());
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_nanos());
+    hash.update(modified.to_le_bytes());
+    Ok(())
 }
 
 fn load_checkpoint(path: &Path, key: &str) -> Result<Option<WorkerResult>> {
