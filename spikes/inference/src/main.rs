@@ -38,28 +38,86 @@ struct Args {
     audio: PathBuf,
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
     runs: u32,
+    /// Process consecutive 30-second windows with one loaded ASR model.
+    #[arg(long, conflicts_with = "runs")]
+    windowed: bool,
 }
 
 fn read_audio(path: &Path) -> Result<Vec<f32>> {
     let mut wav = hound::WavReader::open(path)?;
+    let audio = read_samples(&mut wav, usize::MAX)?;
+    if audio.is_empty() {
+        return Err("expected nonempty audio".into());
+    }
+    Ok(audio)
+}
+
+fn read_samples<R: std::io::Read>(wav: &mut hound::WavReader<R>, count: usize) -> Result<Vec<f32>> {
     let spec = wav.spec();
     if spec.channels != 1 || spec.sample_rate != SAMPLE_RATE {
         return Err("expected a mono WAV at 16 kHz".into());
     }
-    let audio: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+    let samples = match (spec.sample_format, spec.bits_per_sample) {
         (hound::SampleFormat::Int, 16) => wav
             .samples::<i16>()
+            .take(count)
             .map(|sample| sample.map(|value| f32::from(value) / 32_768.0))
-            .collect::<std::result::Result<_, _>>()?,
+            .collect::<std::result::Result<Vec<_>, _>>()?,
         (hound::SampleFormat::Float, 32) => wav
             .samples::<f32>()
-            .collect::<std::result::Result<_, _>>()?,
+            .take(count)
+            .collect::<std::result::Result<Vec<_>, _>>()?,
         _ => return Err("expected 16-bit PCM or 32-bit float samples".into()),
     };
-    if audio.is_empty() || audio.iter().any(|sample| !sample.is_finite()) {
-        return Err("expected nonempty audio with finite samples".into());
+    if samples.iter().any(|sample| !sample.is_finite()) {
+        return Err("expected finite audio samples".into());
     }
-    Ok(audio)
+    Ok(samples)
+}
+
+fn transcribe_windows(args: &Args, backend: &str, provider: ExecutionProvider) -> Result<()> {
+    if !matches!(args.stage, Stage::Asr) {
+        return Err("windowed processing is only available for ASR".into());
+    }
+    let mut wav = hound::WavReader::open(&args.audio)?;
+    let mut samples = read_samples(&mut wav, SAMPLE_RATE as usize * 30)?;
+    if samples.is_empty() {
+        return Err("expected nonempty audio".into());
+    }
+    let config = ExecutionConfig::new().with_execution_provider(provider);
+    let mut model = ParakeetTDT::from_pretrained(&args.model, Some(config))?;
+    let mut segments = Vec::new();
+    let mut offset = 0.0;
+    while !samples.is_empty() {
+        let duration = samples.len() as f64 / f64::from(SAMPLE_RATE);
+        if samples.iter().any(|sample| sample.abs() > 0.0001) {
+            let output =
+                model.transcribe_samples(samples, SAMPLE_RATE, 1, Some(TimestampMode::Words))?;
+            let text = output.text.trim();
+            if !text.is_empty() {
+                let begin = output
+                    .tokens
+                    .first()
+                    .map_or(0.0, |token| f64::from(token.start))
+                    .clamp(0.0, duration);
+                let end = output
+                    .tokens
+                    .last()
+                    .map_or(duration, |token| f64::from(token.end))
+                    .clamp(begin, duration);
+                segments.push(json!({"start_seconds": offset + begin, "end_seconds": offset + end, "text": text}));
+            }
+        }
+        offset += duration;
+        samples = read_samples(&mut wav, SAMPLE_RATE as usize * 30)?;
+    }
+    println!(
+        "{}",
+        serde_json::to_string(
+            &json!({"requested_backend": backend, "audio_seconds": offset, "open_drm_render_nodes": open_render_nodes(), "segments": segments})
+        )?
+    );
+    Ok(())
 }
 
 enum Engine {
@@ -138,6 +196,9 @@ fn main() -> Result<()> {
         #[cfg(not(feature = "vulkan"))]
         Backend::Vulkan => return Err("this spike was built without the vulkan feature".into()),
     };
+    if args.windowed {
+        return transcribe_windows(&args, backend, provider);
+    }
     let audio = read_audio(&args.audio)?;
     let duration = audio.len() as f64 / f64::from(SAMPLE_RATE);
     let config = ExecutionConfig::new().with_execution_provider(provider);
