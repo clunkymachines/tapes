@@ -1,0 +1,200 @@
+use clap::{Parser, ValueEnum};
+use parakeet_rs::{
+    ExecutionConfig, ExecutionProvider, ParakeetTDT, TimestampMode, Transcriber,
+    TranscriptionResult,
+    sortformer::{DiarizationConfig, Sortformer, SpeakerSegment, StreamingProfile},
+};
+use serde_json::{Value, json};
+use std::{
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+const SAMPLE_RATE: u32 = 16_000;
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Backend {
+    Cpu,
+    Vulkan,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Stage {
+    Asr,
+    Diarization,
+}
+
+#[derive(Parser)]
+#[command(about = "Measure local Parakeet ASR or Sortformer on a 16 kHz mono WAV")]
+struct Args {
+    #[arg(value_enum)]
+    stage: Stage,
+    #[arg(value_enum)]
+    backend: Backend,
+    model: PathBuf,
+    audio: PathBuf,
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
+    runs: u32,
+}
+
+fn read_audio(path: &Path) -> Result<Vec<f32>> {
+    let mut wav = hound::WavReader::open(path)?;
+    let spec = wav.spec();
+    if spec.channels != 1 || spec.sample_rate != SAMPLE_RATE {
+        return Err("expected a mono WAV at 16 kHz".into());
+    }
+    let audio: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Int, 16) => wav
+            .samples::<i16>()
+            .map(|sample| sample.map(|value| f32::from(value) / 32_768.0))
+            .collect::<std::result::Result<_, _>>()?,
+        (hound::SampleFormat::Float, 32) => wav
+            .samples::<f32>()
+            .collect::<std::result::Result<_, _>>()?,
+        _ => return Err("expected 16-bit PCM or 32-bit float samples".into()),
+    };
+    if audio.is_empty() || audio.iter().any(|sample| !sample.is_finite()) {
+        return Err("expected nonempty audio with finite samples".into());
+    }
+    Ok(audio)
+}
+
+enum Engine {
+    Asr(Box<ParakeetTDT>),
+    Diarization(Box<Sortformer>),
+}
+
+enum Output {
+    Asr(TranscriptionResult),
+    Diarization(Vec<SpeakerSegment>),
+}
+
+impl Engine {
+    fn run(&mut self, audio: Vec<f32>) -> Result<Output> {
+        match self {
+            Self::Asr(model) => Ok(Output::Asr(model.transcribe_samples(
+                audio,
+                SAMPLE_RATE,
+                1,
+                Some(TimestampMode::Words),
+            )?)),
+            Self::Diarization(model) => {
+                Ok(Output::Diarization(model.diarize(audio, SAMPLE_RATE, 1)?))
+            }
+        }
+    }
+}
+
+impl Output {
+    fn into_json(self) -> Value {
+        match self {
+            Self::Asr(result) => {
+                let words: Vec<_> = result.tokens.into_iter().map(|word| {
+                    json!({"text": word.text, "start_seconds": word.start, "end_seconds": word.end})
+                }).collect();
+                json!({"text": result.text, "words": words})
+            }
+            Self::Diarization(intervals) => {
+                let intervals: Vec<_> = intervals
+                    .into_iter()
+                    .map(|interval| {
+                        json!({"speaker_id": interval.speaker_id, "start_sample": interval.start,
+                        "end_sample": interval.end})
+                    })
+                    .collect();
+                json!({"sample_rate_hz": SAMPLE_RATE, "intervals": intervals})
+            }
+        }
+    }
+}
+
+fn open_render_nodes() -> Vec<PathBuf> {
+    let mut nodes: Vec<_> = fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| fs::read_link(entry.path()).ok())
+        .filter(|target| {
+            target.parent() == Some(Path::new("/dev/dri"))
+                && target
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("renderD"))
+        })
+        .collect();
+    nodes.sort();
+    nodes.dedup();
+    nodes
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let (backend, provider) = match args.backend {
+        Backend::Cpu => ("cpu", ExecutionProvider::BurnCpu),
+        #[cfg(feature = "vulkan")]
+        Backend::Vulkan => ("vulkan", ExecutionProvider::BurnWgpu),
+        #[cfg(not(feature = "vulkan"))]
+        Backend::Vulkan => return Err("this spike was built without the vulkan feature".into()),
+    };
+    let audio = read_audio(&args.audio)?;
+    let duration = audio.len() as f64 / f64::from(SAMPLE_RATE);
+    let config = ExecutionConfig::new().with_execution_provider(provider);
+    let started = Instant::now();
+    let mut engine = match args.stage {
+        Stage::Asr => Engine::Asr(Box::new(ParakeetTDT::from_pretrained(
+            &args.model,
+            Some(config),
+        )?)),
+        Stage::Diarization => {
+            let mut diarizer =
+                Sortformer::with_config(&args.model, Some(config), DiarizationConfig::default())?;
+            diarizer.set_profile(StreamingProfile::offline())?;
+            Engine::Diarization(Box::new(diarizer))
+        }
+    };
+    let load_seconds = started.elapsed().as_secs_f64();
+    let started = Instant::now();
+    let mut output = engine.run(audio.clone())?;
+    let warmup_seconds = started.elapsed().as_secs_f64();
+    let mut measurements = Vec::new();
+    for _ in 0..args.runs {
+        let samples = audio.clone();
+        let started = Instant::now();
+        output = engine.run(samples)?;
+        measurements.push(started.elapsed().as_secs_f64());
+    }
+    let mut ordered = measurements.clone();
+    ordered.sort_by(f64::total_cmp);
+    let median = (ordered[(ordered.len() - 1) / 2] + ordered[ordered.len() / 2]) / 2.0;
+    let mean = measurements.iter().sum::<f64>() / f64::from(args.runs);
+    let variance = measurements
+        .iter()
+        .map(|value| (value - mean).powi(2))
+        .sum::<f64>()
+        / f64::from(args.runs);
+    let peak_rss_kib = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("VmHWM:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+        });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "stage": match args.stage { Stage::Asr => "asr", Stage::Diarization => "diarization" },
+            "requested_backend": backend, "open_drm_render_nodes": open_render_nodes(),
+            "engine": "parakeet-rs 0.4.4 / Burn", "model_path": args.model, "audio_path": args.audio,
+            "audio_seconds": duration, "load_seconds": load_seconds, "first_run_seconds": warmup_seconds,
+            "run_seconds": measurements, "median_seconds": median, "variance_seconds_squared": variance,
+            "rtf": median / duration, "peak_rss_kib": peak_rss_kib, "result": output.into_json(),
+        }))?
+    );
+    Ok(())
+}
