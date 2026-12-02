@@ -1,141 +1,115 @@
-# Tapes
+<p align="center">
+  <img src="logo.png" alt="Tapes — local meeting recording and transcription" width="720">
+</p>
 
-Tapes records the microphone and system output on two tracks and transcribes audio locally. The first CLI is usable on Fedora to record a call, stop it from another terminal, and produce a transcript.
+<h1 align="center">Tapes</h1>
 
-## Build on Fedora
+<p align="center"><strong>Your meetings stay yours.</strong><br>
+Record your microphone and system audio on separate tracks. Get a transcript on your Linux machine, without sending your meeting to a cloud service.</p>
 
-The project was tested on Fedora Workstation 45 x86-64 with Rust and Cargo 1.100. From the repository root, install the build dependencies and build the CLI and its inference worker. The first inference build may take several minutes.
+Tapes is a local-first meeting recorder and transcription CLI for Linux desktops using PipeWire. It captures the microphone and the audio sent to a selected output, then creates searchable transcript files on your computer.
+
+## Why Tapes
+
+- **Private by design:** recordings and transcription stay on your machine. Model files are downloaded only when you explicitly run setup.
+- **Both sides of the conversation:** microphone and system audio are saved as separate tracks, so you can keep or inspect them independently.
+- **Useful files, not a locked workspace:** sessions include WAV audio and transcripts in Markdown, JSON, and SRT formats.
+- **Recoverable recordings:** raw audio is retained so WAV tracks can be rebuilt after an interrupted session.
+- **No account or hosted service:** Tapes runs as a command-line application in your Linux desktop session.
+
+> **Early preview:** Tapes is under active development. The current CLI supports foreground recording and local transcription, but long-call synchronization and speaker identification still need real-meeting validation. There are no packaged releases yet; use the developer setup below to build it from source.
+
+## Get started
+
+### Requirements
+
+- A Linux desktop session running PipeWire and WirePlumber.
+- FFmpeg for audio conversion and transcription.
+- `curl` for the one-time model download.
+- About 2.6 GB of free space for the transcription model, plus space for recordings.
+- A Rust build environment to build the current source preview; see [Developers](#developers).
+
+CPU transcription is available by default. Vulkan acceleration can be requested on supported systems with a compatible Vulkan loader and driver; acceleration depends on the device and driver.
+
+### Build and prepare Tapes
+
+From a checkout of this repository:
 
 ```sh
-sudo dnf install make gcc gcc-c++ glibc-devel pkgconf-pkg-config clang clang-libs pipewire-devel
+make build
+make run doctor
+make run init
+```
+
+`doctor` checks the local audio and transcription setup. `init` downloads and verifies the pinned transcription model. This download is explicit; once the model is installed, transcription can run offline.
+
+### Record and transcribe a meeting
+
+```sh
+make run ARGS='record "Project sync"'
+```
+
+The recording runs in the foreground. Press **Ctrl+C** when the meeting ends, or run `make run stop` from another terminal in the same repository. Tapes saves the session under `~/Meetings/` and starts local transcription when recording stops.
+
+To capture audio without starting transcription automatically, add `--record-only`:
+
+```sh
+make run ARGS='record "Project sync" --record-only'
+```
+
+To choose devices, first list available PipeWire nodes, then pass the node names to `record`:
+
+```sh
+make run devices
+make run ARGS='record "Project sync" --mic "Microphone node" --sink "Output node"'
+```
+
+Use `--mic-only` to record only the microphone. The system track captures all audio routed to the selected output, so let participants know before recording.
+
+### Find your files
+
+Each session contains separate `microphone.wav` and `system.wav` files, raw recoverable audio, and—after transcription—`transcript.md`, `transcript.json`, and `transcript.srt`.
+
+```sh
+make run sessions
+make run status
+make run ARGS='transcribe /path/to/session --offline'
+```
+
+For GPU inference on a supported Vulkan system, pass `--backend vulkan` to `record` or `transcribe`. To rebuild WAV files after an interrupted recording, use `make run ARGS='recover /path/to/session'`.
+
+## Developers
+
+### Build from source
+
+Install Rust and Cargo, Make, a C/C++ toolchain, pkg-config, Clang/libclang, and the PipeWire and SPA development headers using your Linux distribution's package manager. FFmpeg and `curl` are runtime tools for transcription and model setup. Vulkan loader and driver packages are optional and only needed for GPU inference.
+
+Then, from the repository root:
+
+```sh
 make build
 make run
 make run doctor
 ```
 
-`make build` builds the CLI and inference worker. `make run` shows help by default and builds either binary if it is missing. Run a subcommand with `make run doctor` or `make run init`. Pass options and values through `ARGS`, for example `make run init ARGS='--offline'`. After changing the code, run `make build` before `make run`.
+`make build` compiles the CLI and inference worker in release mode. `make run` displays help by default and builds the binaries if they are missing. Run a subcommand directly, for example `make run init` or `make run devices`. Pass options and values through `ARGS`, for example `make run init ARGS='--offline'`. Re-run `make build` after changing source code.
 
-If PipeWire headers are installed outside system paths, Make can read `.build/config.mk` to load local build settings. The `.build/` directory is ignored by Git.
+If PipeWire headers are installed outside standard system paths, use `.build/config.mk` for local build settings. The `.build/` directory is ignored by Git.
 
-Capture uses PipeWire and WirePlumber in the desktop session. FFmpeg is required for transcription, and `curl` downloads models with `tapes init`. Fedora provides `ffmpeg-free` if FFmpeg is missing. Radeon Vulkan uses `vulkan-loader` and `mesa-vulkan-drivers`. [PipeWire](https://packages.fedoraproject.org/pkgs/pipewire/), [FFmpeg](https://packages.fedoraproject.org/pkgs/ffmpeg/ffmpeg-free/), [Mesa Vulkan drivers](https://packages.fedoraproject.org/pkgs/mesa/mesa-vulkan-drivers/)
+### Project layout and experiments
 
-## Record your first call
+- [`spec/tapes-spec.md`](spec/tapes-spec.md) — product and implementation specification.
+- [`spec/tapes-implementation-plan.md`](spec/tapes-implementation-plan.md) — milestone plan.
+- [`docs/m0.md`](docs/m0.md) — prototype measurements and reproduction notes.
+- [`docs/adr/0001-inference.md`](docs/adr/0001-inference.md) — inference engine decision.
+- [`spikes/audio/README.md`](spikes/audio/README.md) — standalone PipeWire capture experiment.
 
-```sh
-./target/release/tapes doctor
-./target/release/tapes devices
-make run ARGS='record "Test" --record-only'
-```
-
-Stop with **Ctrl+C** or run the command below from another terminal in the same repository.
-
-```sh
-./target/release/tapes status
-./target/release/tapes stop
-```
-
-The command prints the session path under `~/Meetings/`. Listen to `microphone.wav` and `system.wav` to check both tracks. `--output PATH` changes the parent directory. `--mic NODE_NAME` and `--sink NODE_NAME` select nodes listed by `devices`. `--mic-only` records only the microphone, and `--seconds 10` schedules a stop after ten seconds of capture.
-
-The monitor records all audio sent to the selected output. Inform participants before recording a call. PCM files and timestamps are kept in `raw/`. After an abrupt stop, `./target/release/tapes recover "SESSION_PATH"` rebuilds WAV files from the available data. `./target/release/tapes sessions` lists recordings.
-
-## Transcribe a session
-
-```sh
-make run init
-./target/release/tapes transcribe "CHEMIN_DE_LA_SESSION" --offline
-```
-
-`init` verifies existing weights or downloads missing Parakeet TDT FP32 files (about 2.55 GB), then verifies their SHA-256 checksums. In this repository, the CLI reuses weights from `.m0/models/` if the XDG model is absent. `init --offline` verifies local weights only. Transcription writes `transcript.md`, `transcript.json`, and `transcript.srt` to the session. `record` starts this processing when stopped unless `--record-only` is set. If a model is missing, the recorded audio remains available.
-
-The `auto` profile uses the CPU for this initial release. Add `--backend vulkan` to `transcribe` or `record` to use the Radeon. Add `--force` to retry a session that already has a transcript. A local audio file can also be passed directly to `transcribe`; use `--output DIRECTORY` to choose the destination.
-
-The CLI uses simple terminal output and a separate inference worker. WAV tracks are aligned using an estimate from PipeWire callbacks. Drift measurement over a long call remains open. Transcription processes the two tracks separately and labels remote voices as `Remote`. Diarization remains available in the inference prototype.
-
-## Component experiments
-
-Build the standalone capture and telemetry utilities with the following commands. The `spike-inference` worker was built with the CLI in the previous section.
+Build the standalone capture and telemetry prototypes with:
 
 ```sh
 cargo build --locked --no-default-features --bin spike-telemetry
 cargo build --locked --manifest-path spikes/audio/Cargo.toml
+cargo build --locked --release --manifest-path spikes/inference/Cargo.toml
 ```
 
-### Run telemetry
-
-```sh
-target/debug/spike-telemetry --samples 3
-```
-
-The output contains one JSON line per second. Add `--pid 1234` to monitor a specific process.
-
-### Record two tracks with the prototype
-
-```sh
-spikes/audio/target/debug/spike-audio devices
-mkdir -p .m0
-spikes/audio/target/debug/spike-audio record \
-  --output-dir ".m0/capture-$(date +%Y%m%d-%H%M%S)" --seconds 10
-```
-
-`devices` lists nodes and their names. `record` uses the default devices. Use `--mic NODE_NAME` and `--sink NODE_NAME` to select them. The output directory must be new. Without `--seconds`, stop with Ctrl+C.
-
-The prototype records the microphone and all audio sent through the selected output. Inform participants before recording a call. The directory contains `microphone.f32le` and `system.f32le`, one raw PCM file per track, plus a CSV per track with format and timestamps. To test capture without using a physical microphone, follow the [private PipeWire graph test](spikes/audio/README.md#reproduce-the-synthetic-capture).
-
-### Transcribe with the prototype
-
-#### Prepare the Parakeet TDT model
-
-The FP32 weights are about 2.55 GB. This step downloads them to `.m0/` and verifies their integrity; Git ignores this directory. Once installed, transcription runs offline. [Export pinned to revision 2668493](https://huggingface.co/altunenes/parakeet-rs/tree/26684938ff242cb4f7a65fad712476c6015a4477/parakeet-tdt-0.6b-v3)
-
-```sh
-(
-  set -e
-  model=.m0/models/parakeet-tdt-0.6b-v3
-  source_url=https://huggingface.co/altunenes/parakeet-rs/resolve/26684938ff242cb4f7a65fad712476c6015a4477/parakeet-tdt-0.6b-v3
-  mkdir -p "$model"
-  for file in encoder-model.onnx encoder-model.onnx.data decoder_joint-model.onnx vocab.txt; do
-    if [ ! -f "$model/$file" ]; then
-      curl --fail --location --retry 2 --continue-at - \
-        --output "$model/$file.part" "$source_url/$file"
-      mv "$model/$file.part" "$model/$file"
-    fi
-  done
-  cd "$model"
-  sha256sum --check <<'SHA256'
-8f72233edd8175da74950bbcec59f4fe8405455f6e038cdb2e530c54ab0d46ed  encoder-model.onnx
-40c1f3a0455a376fe906eb6caab976231bf0420df1e4e70929b11fba1410ccbc  encoder-model.onnx.data
-9ce45c12b84c88366e259d51701eb6061bb40a8f3caee486fb7c3fe52ac131ac  decoder_joint-model.onnx
-d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d  vocab.txt
-SHA256
-)
-```
-
-#### Try the CPU and Radeon
-
-Replace `audio.wav` with the path to a local file. The prototype accepts a 16 kHz mono WAV in 16-bit PCM or 32-bit float format. Use FFmpeg to convert other formats. On Fedora, the binary is provided by `ffmpeg-free`.
-
-```sh
-ffmpeg -i audio.wav -ac 1 -ar 16000 -c:a pcm_s16le .m0/audio-16k.wav
-
-RAYON_NUM_THREADS=4 spikes/inference/target/release/spike-inference asr cpu \
-  .m0/models/parakeet-tdt-0.6b-v3 .m0/audio-16k.wav --runs 1
-```
-
-For the Framework's integrated Radeon on Fedora x86-64, use the Radeon ICD and the integrated GPU index. The first Vulkan run may take longer than subsequent runs.
-
-```sh
-VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json \
-CUBECL_WGPU_DEFAULT_DEVICE='IntegratedGpu(0)' \
-  spikes/inference/target/release/spike-inference asr vulkan \
-  .m0/models/parakeet-tdt-0.6b-v3 .m0/audio-16k.wav --runs 1
-```
-
-Both commands write JSON containing the text, timestamps, and measurements. `--runs 1` performs a warm-up followed by one timed run. Add `> .m0/transcript.json` to save the result. If Vulkan fails, rerun the CPU command.
-
-To test diarization separately, download `nemotron3_diar_v3.onnx` from the same revision, verify its SHA-256 against the report, and pass its path to `spike-inference diarization cpu MODEL.onnx AUDIO.wav --runs 1`. [Sortformer weights](https://huggingface.co/altunenes/parakeet-rs/tree/26684938ff242cb4f7a65fad712476c6015a4477/nemotron-3-diarization), [M0 report](docs/m0.md)
-
-## Further reading
-
-- [Tapes specification](spec/tapes-spec.md)
-- [Implementation plan](spec/tapes-implementation-plan.md)
-- [M0 measurements and procedures](docs/m0.md)
+The audio prototype can be exercised on a private synthetic PipeWire graph without opening a physical microphone. See its [reproduction guide](spikes/audio/README.md#reproduce-the-synthetic-capture). Inference benchmark fixtures and detailed results are documented in the [M0 report](docs/m0.md).
