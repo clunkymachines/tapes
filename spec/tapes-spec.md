@@ -59,7 +59,7 @@ tapes models list                           List installed / available models
 tapes models fetch [PROFILE]                Download pinned model assets
 tapes devices [--json]                      Enumerate sources and sinks
 tapes doctor [--json]                       Diagnose audio, drivers, model cache and inference
-tapes benchmark [--backend auto|cpu|vulkan]  Compare supported inference configurations
+tapes benchmark AUDIO [--backend auto|cpu|vulkan] [--runs N] Compare local CPU/Vulkan ASR (max 120 s; never uploaded)
 tapes record [TITLE] [OPTIONS]              Record in foreground, then process by default
 tapes status [--json]                       Inspect active recording or processing session
 tapes stop                                  Ask an active foreground session to finalize

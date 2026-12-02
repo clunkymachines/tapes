@@ -15,7 +15,7 @@ use std::{
 
 use crate::{Result, models, session};
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Backend {
     Auto,
     Cpu,
@@ -104,7 +104,7 @@ pub fn worker() -> Result<PathBuf> {
     Err("inference worker unavailable; build it with cargo build --locked --release --manifest-path spikes/inference/Cargo.toml".into())
 }
 
-fn run_child(
+pub(crate) fn run_child(
     command: &mut Command,
     stop: &AtomicBool,
     name: &str,
@@ -314,7 +314,7 @@ fn save_checkpoint(path: &Path, key: String, result: &WorkerResult) -> Result<()
     session::atomic_write(path, &bytes)
 }
 
-fn radeon_present() -> bool {
+pub(crate) fn radeon_present() -> bool {
     fs::read_dir("/sys/class/drm")
         .into_iter()
         .flatten()

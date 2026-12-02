@@ -5,16 +5,20 @@ mod session;
 mod transcript;
 
 use clap::{Args, Parser, Subcommand};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
 use std::{
-    fs, io,
+    env,
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
+    time::Duration,
 };
 
 use control::{Active, Recorder};
@@ -52,6 +56,8 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Compare local ASR performance on a private audio sample.
+    Benchmark(BenchmarkArgs),
     /// Capture in the foreground and transcribe after stopping.
     Record(RecordArgs),
     /// Show the active foreground session.
@@ -142,6 +148,45 @@ struct TranscribeArgs {
     force: bool,
     #[command(flatten)]
     inference: InferenceArgs,
+}
+
+#[derive(Args)]
+struct BenchmarkArgs {
+    /// Local speech sample to benchmark. Audio is never uploaded.
+    audio: PathBuf,
+    #[arg(long, value_enum, default_value_t = Backend::Auto)]
+    backend: Backend,
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=10))]
+    runs: u32,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    threads: Option<u32>,
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    model: ModelArgs,
+}
+
+#[derive(Deserialize)]
+struct BenchmarkWorkerResult {
+    audio_seconds: f64,
+    median_seconds: f64,
+    variance_seconds_squared: f64,
+    rtf: f64,
+    peak_rss_kib: Option<u64>,
+    open_drm_render_nodes: Vec<PathBuf>,
+}
+
+#[derive(Serialize)]
+struct BackendBenchmark {
+    backend: &'static str,
+    threads: u32,
+    audio_seconds: Option<f64>,
+    median_seconds: Option<f64>,
+    variance_seconds_squared: Option<f64>,
+    rtf: Option<f64>,
+    peak_rss_kib: Option<u64>,
+    render_nodes: Vec<PathBuf>,
+    error: Option<String>,
 }
 
 fn interrupt_flag() -> Result<Arc<AtomicBool>> {
@@ -552,6 +597,220 @@ fn fetch_model(args: ModelArgs, offline: bool) -> Result<()> {
     Ok(())
 }
 
+fn configure_vulkan(command: &mut Command) {
+    if env::var_os("CUBECL_WGPU_DEFAULT_DEVICE").is_none() {
+        command.env("CUBECL_WGPU_DEFAULT_DEVICE", "IntegratedGpu(0)");
+    }
+    let radeon_icd = "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json";
+    if env::var_os("VK_DRIVER_FILES").is_none()
+        && Path::new(radeon_icd).is_file()
+        && transcript::radeon_present()
+    {
+        command.env("VK_DRIVER_FILES", radeon_icd);
+    }
+}
+
+fn benchmark_backend(
+    backend: Backend,
+    model: &Path,
+    worker: &Path,
+    audio: &Path,
+    output: &Path,
+    args: &BenchmarkArgs,
+    stop: &AtomicBool,
+    audio_seconds: f64,
+) -> Result<BackendBenchmark> {
+    let (name, deadline) = match backend {
+        Backend::Cpu => ("cpu", None),
+        Backend::Vulkan => (
+            "vulkan",
+            Some(Duration::from_secs(120 + 2 * audio_seconds.ceil() as u64)),
+        ),
+        Backend::Auto => return Err("benchmark requires a concrete backend".into()),
+    };
+    let threads = args
+        .threads
+        .or_else(|| env::var("RAYON_NUM_THREADS").ok()?.parse().ok())
+        .unwrap_or_else(|| {
+            thread::available_parallelism().map_or(1, |count| count.get().min(4) as u32)
+        });
+    eprintln!(
+        "Benchmarking {name} with {threads} threads (warm-up plus {} timed runs)…",
+        args.runs
+    );
+    let mut command = Command::new(worker);
+    command
+        .args(["asr", name])
+        .arg(model)
+        .arg(audio)
+        .arg("--runs")
+        .arg(args.runs.to_string())
+        .stdout(File::create(output)?);
+    command.env("RAYON_NUM_THREADS", threads.to_string());
+    if backend == Backend::Vulkan {
+        configure_vulkan(&mut command);
+    }
+    if let Err(error) =
+        transcript::run_child(&mut command, stop, "benchmark inference worker", deadline)
+    {
+        if stop.load(Ordering::Acquire) {
+            return Err(error);
+        }
+        return Ok(BackendBenchmark {
+            backend: name,
+            threads,
+            audio_seconds: None,
+            median_seconds: None,
+            variance_seconds_squared: None,
+            rtf: None,
+            peak_rss_kib: None,
+            render_nodes: Vec::new(),
+            error: Some(error.to_string()),
+        });
+    }
+    let measured: BenchmarkWorkerResult = serde_json::from_reader(File::open(output)?)?;
+    let error = if backend == Backend::Vulkan && measured.open_drm_render_nodes.is_empty() {
+        Some(
+            "No hardware render node was reported; software adapters do not count as GPU acceleration."
+                .into(),
+        )
+    } else {
+        None
+    };
+    Ok(BackendBenchmark {
+        backend: name,
+        threads,
+        audio_seconds: Some(measured.audio_seconds),
+        median_seconds: Some(measured.median_seconds),
+        variance_seconds_squared: Some(measured.variance_seconds_squared),
+        rtf: Some(measured.rtf),
+        peak_rss_kib: measured.peak_rss_kib,
+        render_nodes: measured.open_drm_render_nodes,
+        error,
+    })
+}
+
+fn benchmark(args: BenchmarkArgs) -> Result<u8> {
+    let model = models::directory(args.model.model_dir.as_deref())?;
+    if !models::available(&model) {
+        return Err(format!(
+            "model is unavailable; run tapes init --model-dir {}",
+            model.display()
+        )
+        .into());
+    }
+    let worker = transcript::worker()?;
+    let stop = interrupt_flag()?;
+    let temporary = tempfile::tempdir()?;
+    let audio = temporary.path().join("benchmark.wav");
+    let source = args.audio.canonicalize()?;
+    transcript::run_child(
+        Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+            ])
+            .arg(source)
+            .args([
+                "-map",
+                "0:a:0",
+                "-t",
+                "121",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&audio)
+            .stdout(Stdio::null()),
+        &stop,
+        "FFmpeg",
+        None,
+    )?;
+    let wav = hound::WavReader::open(&audio)?;
+    let audio_seconds = f64::from(wav.duration()) / f64::from(wav.spec().sample_rate);
+    if audio_seconds <= 0.0 || audio_seconds > 120.0 {
+        return Err("benchmark audio must be longer than zero and no more than 120 seconds".into());
+    }
+    let backends: &[Backend] = match args.backend {
+        Backend::Auto => &[Backend::Cpu, Backend::Vulkan],
+        Backend::Cpu => &[Backend::Cpu],
+        Backend::Vulkan => &[Backend::Vulkan],
+    };
+    let mut results = Vec::new();
+    for backend in backends {
+        let name = match backend {
+            Backend::Cpu => "cpu",
+            Backend::Vulkan => "vulkan",
+            Backend::Auto => unreachable!(),
+        };
+        results.push(benchmark_backend(
+            *backend,
+            &model,
+            &worker,
+            &audio,
+            &temporary.path().join(format!("{name}.json")),
+            &args,
+            &stop,
+            audio_seconds,
+        )?);
+    }
+    if args.json {
+        print_json(&serde_json::json!({
+            "schema_version": 1,
+            "audio_path": args.audio,
+            "audio_seconds": audio_seconds,
+            "model": models::MODEL_NAME,
+            "model_revision": models::REVISION,
+            "timed_runs": args.runs,
+            "results": results,
+        }))?;
+    } else {
+        println!(
+            "Benchmark sample: {} ({audio_seconds:.1} s)",
+            args.audio.display()
+        );
+        println!("Backend\tThreads\tMedian\tRTF\tPeak RSS\tRender nodes\tStatus");
+        for result in &results {
+            let median = result
+                .median_seconds
+                .map_or_else(|| "—".into(), |value| format!("{value:.2} s"));
+            let rtf = result
+                .rtf
+                .map_or_else(|| "—".into(), |value| format!("{value:.3}"));
+            let rss = result.peak_rss_kib.map_or_else(
+                || "—".into(),
+                |value| format!("{:.0} MiB", value as f64 / 1024.0),
+            );
+            let nodes = result
+                .render_nodes
+                .iter()
+                .map(|node| node.display().to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let status = result.error.as_deref().unwrap_or("ok");
+            println!(
+                "{}\t{}\t{median}\t{rtf}\t{rss}\t{}\t{status}",
+                result.backend,
+                result.threads.to_string(),
+                if nodes.is_empty() { "—" } else { &nodes }
+            );
+        }
+    }
+    Ok(if results.iter().all(|result| result.error.is_some()) {
+        1
+    } else {
+        0
+    })
+}
+
 fn print_json(value: &impl Serialize) -> Result<()> {
     println!("{}", serde_json::to_string(value)?);
     Ok(())
@@ -566,6 +825,7 @@ fn run(cli: Cli) -> Result<u8> {
         },
         Action::Devices { json } => devices(json)?,
         Action::Doctor { json } => doctor(json)?,
+        Action::Benchmark(args) => return benchmark(args),
         Action::Record(args) => return record(args),
         Action::Status { json } => {
             let status = control::request(false)?;

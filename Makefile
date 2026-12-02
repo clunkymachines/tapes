@@ -1,5 +1,5 @@
 CARGO ?= cargo
-TAPES_COMMANDS := init models devices doctor record status stop transcribe recover sessions help
+TAPES_COMMANDS := init models devices doctor benchmark record status stop transcribe recover sessions help
 ifeq ($(firstword $(MAKECMDGOALS)),run)
 RUN_COMMAND := $(filter $(TAPES_COMMANDS),$(word 2,$(MAKECMDGOALS)))
 ifneq ($(and $(RUN_COMMAND),$(word 3,$(MAKECMDGOALS))),)

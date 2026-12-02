@@ -78,6 +78,14 @@ tapes transcribe /path/to/session --offline
 
 For GPU inference on a supported Vulkan system, pass `--backend vulkan` to `record` or `transcribe`. To rebuild WAV files after an interrupted recording, use `tapes recover /path/to/session`.
 
+Compare local CPU and Vulkan transcription speed with a short speech sample (up to 120 seconds):
+
+```sh
+tapes benchmark /path/to/speech.wav --runs 3
+```
+
+The sample is processed locally and never uploaded. Use `--backend cpu` or `--backend vulkan` to measure one backend, and `--json` for machine-readable results.
+
 ## Developers
 
 ### Build from source
@@ -93,6 +101,8 @@ make run doctor
 ```
 
 `make build` compiles the CLI and inference worker in release mode. `make run` displays help by default and builds the binaries if they are missing. Run a subcommand directly, for example `make run init` or `make run devices`. For nested commands, pass the full command through `ARGS`, for example `make run ARGS='models list'`. Pass options and values through `ARGS`, for example `make run init ARGS='--offline'`. Re-run `make build` after changing source code.
+
+Run the ASR benchmark from a developer checkout with `make run benchmark ARGS='/path/to/speech.wav --runs 3'`.
 
 If PipeWire headers are installed outside standard system paths, use `.build/config.mk` for local build settings. The `.build/` directory is ignored by Git.
 
