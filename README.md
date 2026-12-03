@@ -31,7 +31,7 @@ Tapes does not have a published Linux installer or release package yet. Once a r
 - About 2.6 GB of free space for the transcription model, plus space for recordings.
 - A Tapes Linux release installed on your system. Release packages are not available yet.
 
-CPU transcription is available by default. Vulkan acceleration can be requested on supported systems with a compatible Vulkan loader and driver; acceleration depends on the device and driver.
+By default, Tapes tries Vulkan inference and checks that a hardware render device is actually used. If Vulkan setup or inference fails, it retries that track on CPU. Use `--backend cpu` to force CPU, or `--backend vulkan` to require Vulkan without fallback.
 
 ### Prepare Tapes
 

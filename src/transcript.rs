@@ -23,9 +23,10 @@ pub enum Backend {
 }
 
 impl Backend {
-    pub fn engine(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
-            Self::Auto | Self::Cpu => "cpu",
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
             Self::Vulkan => "vulkan",
         }
     }
@@ -49,6 +50,8 @@ struct WorkerSegment {
 struct Checkpoint {
     version: u32,
     key: String,
+    backend: String,
+    fallback_reason: Option<String>,
     result: WorkerResult,
 }
 
@@ -59,6 +62,7 @@ struct Segment {
     end_ms: u64,
     track: &'static str,
     speaker: &'static str,
+    backend: String,
     text: String,
 }
 
@@ -140,9 +144,12 @@ pub(crate) fn run_child(
     }
 }
 
-fn transcribe_track(job: &Job<'_>, source: &Path, temp: &Path) -> Result<WorkerResult> {
+fn transcribe_track(
+    job: &Job<'_>,
+    source: &Path,
+    temp: &Path,
+) -> Result<(WorkerResult, &'static str, Option<String>)> {
     let wav = temp.join("audio.wav");
-    let output = temp.join("worker.json");
     if !fs::metadata(source)?.is_file() {
         return Err("audio input must be a regular file".into());
     }
@@ -174,13 +181,38 @@ fn transcribe_track(job: &Job<'_>, source: &Path, temp: &Path) -> Result<WorkerR
         "FFmpeg",
         None,
     )?;
-    let backend = job.backend.engine();
-    eprintln!("Transcribing {} ({backend})…", source.display());
+    let output = temp.join("worker.json");
+    let preferred = match job.backend {
+        Backend::Auto | Backend::Vulkan => "vulkan",
+        Backend::Cpu => "cpu",
+    };
+    match transcribe_backend(job, &wav, &output, preferred) {
+        Ok(result) => Ok((result, preferred, None)),
+        Err(error) if matches!(job.backend, Backend::Auto) => {
+            if job.stop.load(Ordering::Acquire) {
+                return Err(error);
+            }
+            let reason = error.to_string();
+            eprintln!("Vulkan unavailable for this track ({reason}); retrying on CPU.");
+            transcribe_backend(job, &wav, &output, "cpu")
+                .map(|result| (result, "cpu", Some(reason)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn transcribe_backend(
+    job: &Job<'_>,
+    wav: &Path,
+    output: &Path,
+    backend: &'static str,
+) -> Result<WorkerResult> {
+    eprintln!("Transcribing audio ({backend})…");
     let mut command = Command::new(job.worker);
     command
         .args(["asr", backend])
         .arg(job.model)
-        .arg(&wav)
+        .arg(wav)
         .arg("--windowed")
         .stdout(File::create(&output)?);
     if let Some(threads) = job.threads {
@@ -190,17 +222,8 @@ fn transcribe_track(job: &Job<'_>, source: &Path, temp: &Path) -> Result<WorkerR
         command.env("RAYON_NUM_THREADS", threads.to_string());
     }
     let deadline = if backend == "vulkan" {
-        if env::var_os("CUBECL_WGPU_DEFAULT_DEVICE").is_none() {
-            command.env("CUBECL_WGPU_DEFAULT_DEVICE", "IntegratedGpu(0)");
-        }
-        let radeon = "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json";
-        if env::var_os("VK_DRIVER_FILES").is_none()
-            && Path::new(radeon).is_file()
-            && radeon_present()
-        {
-            command.env("VK_DRIVER_FILES", radeon);
-        }
-        let measured_seconds = fs::metadata(&wav)?.len() / 32_000;
+        configure_vulkan(&mut command);
+        let measured_seconds = fs::metadata(wav)?.len() / 32_000;
         Some(Duration::from_secs(120 + 2 * measured_seconds))
     } else {
         None
@@ -213,6 +236,16 @@ fn transcribe_track(job: &Job<'_>, source: &Path, temp: &Path) -> Result<WorkerR
     Ok(result)
 }
 
+fn configure_vulkan(command: &mut Command) {
+    if env::var_os("CUBECL_WGPU_DEFAULT_DEVICE").is_none() {
+        command.env("CUBECL_WGPU_DEFAULT_DEVICE", "IntegratedGpu(0)");
+    }
+    let radeon = "/usr/share/vulkan/icd.d/radeon_icd.x86_64.json";
+    if env::var_os("VK_DRIVER_FILES").is_none() && Path::new(radeon).is_file() && radeon_present() {
+        command.env("VK_DRIVER_FILES", radeon);
+    }
+}
+
 fn checkpoint_key(job: &Job<'_>, track: &str, source: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     hash.update(b"tapes-transcript-checkpoint-v1\0");
@@ -220,7 +253,7 @@ fn checkpoint_key(job: &Job<'_>, track: &str, source: &Path) -> Result<String> {
     hash.update(track.as_bytes());
     hash.update(models::MODEL_NAME.as_bytes());
     hash.update(models::REVISION.as_bytes());
-    hash.update(job.backend.engine().as_bytes());
+    hash.update(job.backend.name().as_bytes());
     hash.update(job.threads.unwrap_or(0).to_le_bytes());
     hash.update(job.model.canonicalize()?.to_string_lossy().as_bytes());
     let worker = job.worker.canonicalize()?;
@@ -238,6 +271,26 @@ fn checkpoint_key(job: &Job<'_>, track: &str, source: &Path) -> Result<String> {
         hash.update([0]);
         if let Some(value) = env::var_os(name) {
             hash.update(value.to_string_lossy().as_bytes());
+        }
+        hash.update([0]);
+    }
+    let mut render_nodes = fs::read_dir("/sys/class/drm")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
+        .collect::<Vec<_>>();
+    render_nodes.sort_by_key(|entry| entry.file_name());
+    for node in render_nodes {
+        hash.update(node.file_name().to_string_lossy().as_bytes());
+        for attribute in ["vendor", "device"] {
+            if let Ok(value) = fs::read_to_string(node.path().join("device").join(attribute)) {
+                hash.update(value.trim().as_bytes());
+            }
+            hash.update([0]);
+        }
+        if let Ok(driver) = fs::read_link(node.path().join("device/driver")) {
+            hash.update(driver.to_string_lossy().as_bytes());
         }
         hash.update([0]);
     }
@@ -265,7 +318,10 @@ fn hash_file_stamp(hash: &mut Sha256, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn load_checkpoint(path: &Path, key: &str) -> Result<Option<WorkerResult>> {
+fn load_checkpoint(
+    path: &Path,
+    key: &str,
+) -> Result<Option<(WorkerResult, String, Option<String>)>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -280,9 +336,11 @@ fn load_checkpoint(path: &Path, key: &str) -> Result<Option<WorkerResult>> {
     }
     let bytes = fs::read(path)?;
     match serde_json::from_slice::<Checkpoint>(&bytes) {
-        Ok(checkpoint) if checkpoint.version == 1 && checkpoint.key == key => {
-            Ok(Some(checkpoint.result))
-        }
+        Ok(checkpoint) if checkpoint.version == 2 && checkpoint.key == key => Ok(Some((
+            checkpoint.result,
+            checkpoint.backend,
+            checkpoint.fallback_reason,
+        ))),
         _ => {
             eprintln!(
                 "Ignoring stale or invalid transcription checkpoint {}",
@@ -293,10 +351,18 @@ fn load_checkpoint(path: &Path, key: &str) -> Result<Option<WorkerResult>> {
     }
 }
 
-fn save_checkpoint(path: &Path, key: String, result: &WorkerResult) -> Result<()> {
+fn save_checkpoint(
+    path: &Path,
+    key: String,
+    backend: &str,
+    fallback_reason: Option<String>,
+    result: &WorkerResult,
+) -> Result<()> {
     let bytes = serde_json::to_vec(&Checkpoint {
-        version: 1,
+        version: 2,
         key,
+        backend: backend.to_owned(),
+        fallback_reason,
         result: WorkerResult {
             audio_seconds: result.audio_seconds,
             open_drm_render_nodes: result.open_drm_render_nodes.clone(),
@@ -358,7 +424,7 @@ pub fn export(job: Job<'_>, tracks: &[(&str, &'static str, &'static str, PathBuf
         session_id: job.session_id,
         time_unit: "ms",
         duration_ms: 0,
-        backend: job.backend.engine(),
+        backend: job.backend.name(),
         model: models::MODEL_NAME,
         model_revision: models::REVISION,
         segments: Vec::new(),
@@ -367,15 +433,28 @@ pub fn export(job: Job<'_>, tracks: &[(&str, &'static str, &'static str, PathBuf
     for (label, track, speaker, path) in tracks {
         let checkpoint_path = checkpoint_dir.join(format!("{track}.json"));
         let key = checkpoint_key(&job, track, path)?;
-        let result = if let Some(result) = load_checkpoint(&checkpoint_path, &key)? {
-            eprintln!("Reusing completed transcription for {label}.");
-            result
-        } else {
-            eprintln!("Processing {label}…");
-            let result = transcribe_track(&job, path, temporary.path())?;
-            save_checkpoint(&checkpoint_path, key, &result)?;
-            result
-        };
+        let (result, backend, fallback_reason) =
+            if let Some(cached) = load_checkpoint(&checkpoint_path, &key)? {
+                eprintln!("Reusing completed transcription for {label}.");
+                cached
+            } else {
+                eprintln!("Processing {label}…");
+                let (result, backend, fallback_reason) =
+                    transcribe_track(&job, path, temporary.path())?;
+                save_checkpoint(
+                    &checkpoint_path,
+                    key,
+                    backend,
+                    fallback_reason.clone(),
+                    &result,
+                )?;
+                (result, backend.to_owned(), fallback_reason)
+            };
+        if let Some(reason) = fallback_reason {
+            trans.warnings.push(format!(
+                "{label}: Vulkan failed; transcription used CPU instead ({reason})"
+            ));
+        }
         let duration_ms = millis(result.audio_seconds);
         trans.duration_ms = trans.duration_ms.max(duration_ms);
         for item in result.segments {
@@ -387,6 +466,7 @@ pub fn export(job: Job<'_>, tracks: &[(&str, &'static str, &'static str, PathBuf
                 end_ms,
                 track,
                 speaker,
+                backend: backend.clone(),
                 text: item.text,
             });
         }
@@ -529,10 +609,19 @@ mod tests {
             }],
         };
 
-        save_checkpoint(&path, "input-a".into(), &result).unwrap();
-        let cached = load_checkpoint(&path, "input-a").unwrap().unwrap();
+        save_checkpoint(
+            &path,
+            "input-a".into(),
+            "cpu",
+            Some("Vulkan initialization failed".into()),
+            &result,
+        )
+        .unwrap();
+        let (cached, backend, fallback) = load_checkpoint(&path, "input-a").unwrap().unwrap();
         assert_eq!(cached.audio_seconds, 4.5);
         assert_eq!(cached.segments[0].text, "A completed segment");
+        assert_eq!(backend, "cpu");
+        assert_eq!(fallback.as_deref(), Some("Vulkan initialization failed"));
         assert!(load_checkpoint(&path, "input-b").unwrap().is_none());
     }
 }

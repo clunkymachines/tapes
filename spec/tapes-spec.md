@@ -269,7 +269,7 @@ Selection flow:
 2. Load a short pinned test sample and verify each candidate actually performs the requested model inference with correct output, finite scores where relevant, and no fatal errors. Check whether the runtime is using the intended adapter and report unknown operator placement honestly.
 3. Run a small warmup, then time representative ASR and diarization work independently. CPU may beat an iGPU, and GPU ASR does not imply GPU diarization is best.
 4. Store the winning compatible profiles in a local cache keyed by app build, backend/runtime version, model revision/quantization, device/driver and relevant settings.
-5. In `auto`, prefer a stable measured profile; if no cache exists, perform a bounded smoke test and lightweight comparison after recording, or use a safe CPU profile if benchmarking is unavailable. Never block capture on probing.
+5. In `auto`, prefer a stable measured profile. Until a benchmark profile is cached, try Vulkan on the saved audio and require a hardware render node; if acceleration cannot be confirmed, retry that stage on CPU. Never block capture on probing.
 6. If GPU initialization, device loss, allocation, or inference fails, retry the current unfinished stage on CPU. Keep completed stages intact; never duplicate segments or silently drop audio. Log and expose the reason. Forced `--backend vulkan` fails clearly rather than silently switching; offer an explicit retry with `auto` or `cpu`.
 
 Inference runs in a subprocess of the same executable (hidden worker subcommand), enabling recovery from native library crashes and GPU initialization failures, as well as controlled cancellation. Use versioned structured progress over IPC; capture worker logs separately. Cap restart attempts. A worker crash must never kill or corrupt the recorder.
@@ -429,9 +429,10 @@ backend = "cpu"
   "session_id": "abc123",
   "time_unit": "ms",
   "duration_ms": 2912000,
+  "backend": "auto",
   "segments": [
-    {"id":"s1","start_ms":1200,"end_ms":3400,"track":"mic","speaker":"You","text":"Bonjour à tous."},
-    {"id":"s2","start_ms":3100,"end_ms":5800,"track":"system","speaker":"Speaker 1","text":"Oui, on peut commencer."}
+    {"id":"s1","start_ms":1200,"end_ms":3400,"track":"mic","speaker":"You","backend":"vulkan","text":"Bonjour à tous."},
+    {"id":"s2","start_ms":3100,"end_ms":5800,"track":"system","speaker":"Speaker 1","backend":"cpu","text":"Oui, on peut commencer."}
   ],
   "warnings": []
 }

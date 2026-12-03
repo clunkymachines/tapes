@@ -12,7 +12,7 @@ Sortformer kept three stable speaker IDs across nine human speech turns and retu
 
 ## Implementation consequences
 
-- Use CPU as the safe profile before the first benchmark. Choose Vulkan when a profile validated on the machine shows a benefit, accounting for startup cost and input size. Full-pipeline measurements will determine the thresholds.
+- In `auto`, try Vulkan on saved audio and require a hardware render node. If initialization, device selection, or inference fails, retry the unfinished track on CPU and report the reason. A future benchmark cache can choose CPU on machines where Vulkan does not benefit the full pipeline.
 - Run each inference stage in a process of the same binary, with a startup deadline and progress monitoring. A test without a Vulkan ICD was stopped by the watchdog after 30 seconds. In `auto` mode, a rejection, crash, or GPU timeout triggers one CPU retry of the interrupted stage. When Vulkan is explicitly requested, report the failure instead of switching backends.
 - Verify the effective API and physical device ID before counting a Vulkan result. The BurnWgpu path in `parakeet-rs` requests an automatic wgpu backend. CubeCL can select by type and index, but may consider OpenGL or a software adapter when Vulkan is unavailable. The product must require Vulkan and exclude software adapters from this path. Check whether an upstream API accepts a pinned device, then assess the required adaptation before stabilizing `--device`.
 - Keep GPU loading optional. The same binary ran CPU ASR without GPU access and with the Vulkan loader hidden. The prototype dynamically loads `libc`, `libm`, and `libgcc_s`. Repeat this check on the release artifact before distribution.
