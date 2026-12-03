@@ -2,7 +2,9 @@ mod audio_files;
 mod control;
 mod models;
 mod session;
+mod telemetry;
 mod transcript;
+mod tui;
 
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -24,6 +26,7 @@ use std::{
 use control::{Active, Recorder};
 use session::{Manifest, State};
 use transcript::{Backend, Job};
+use tui::{Dashboard, Phase};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -127,7 +130,7 @@ struct RecordArgs {
     /// Save the audio without loading a model.
     #[arg(long)]
     record_only: bool,
-    /// Use plain terminal output, which is the default in this build.
+    /// Use plain terminal output.
     #[arg(long)]
     no_tui: bool,
     /// Stop after this many seconds once the streams are ready.
@@ -146,6 +149,9 @@ struct TranscribeArgs {
     /// Replace previously generated transcripts.
     #[arg(long)]
     force: bool,
+    /// Use plain terminal output.
+    #[arg(long)]
+    no_tui: bool,
     #[command(flatten)]
     inference: InferenceArgs,
 }
@@ -212,10 +218,21 @@ fn record(args: RecordArgs) -> Result<u8> {
     let _lock = session::lock(&path.join(".session.lock"))?;
     session::save(&path, &manifest)?;
     recorder.update(active(&path, &manifest));
-    eprintln!(
-        "Recording to {}. Ctrl+C or tapes stop will finalize it.",
-        path.display()
+    let mut dashboard = Dashboard::start(
+        args.no_tui,
+        &manifest.title,
+        &path,
+        Phase::Recording,
+        args.record_only,
+        args.mic_only,
+        stop.clone(),
     );
+    if dashboard.is_none() {
+        eprintln!(
+            "Recording to {}. Ctrl+C or tapes stop will finalize it.",
+            path.display()
+        );
+    }
     let result = spike_audio::record(spike_audio::RecordOptions {
         output: &path.join("raw"),
         mic: args.mic.as_deref(),
@@ -223,7 +240,11 @@ fn record(args: RecordArgs) -> Result<u8> {
         mic_only: args.mic_only,
         seconds: args.seconds,
         stop: Some(stop.clone()),
+        monitor: dashboard.as_ref().map(Dashboard::capture_monitor),
     });
+    if let Some(view) = &dashboard {
+        view.phase(Phase::Finalizing);
+    }
     manifest.state = State::Finalizing;
     recorder.update(active(&path, &manifest));
     stop.store(false, Ordering::Release);
@@ -244,6 +265,7 @@ fn record(args: RecordArgs) -> Result<u8> {
     session::save(&path, &manifest)?;
     recorder.update(active(&path, &manifest));
     if degraded {
+        drop(dashboard.take());
         for warning in &manifest.warnings {
             eprintln!("tapes: {warning}");
         }
@@ -254,7 +276,7 @@ fn record(args: RecordArgs) -> Result<u8> {
         println!("{}", path.display());
         return Ok(4);
     }
-    let code = if args.record_only {
+    let code = if args.record_only || dashboard.as_ref().is_some_and(Dashboard::save_only) {
         0
     } else {
         let output = path.clone();
@@ -266,8 +288,10 @@ fn record(args: RecordArgs) -> Result<u8> {
             &stop,
             false,
             Some(&recorder),
+            &mut dashboard,
         )?
     };
+    drop(dashboard);
     println!("{}", path.display());
     Ok(code)
 }
@@ -323,9 +347,11 @@ fn process_session(
     stop: &AtomicBool,
     force: bool,
     recorder: Option<&Recorder>,
+    dashboard: &mut Option<Dashboard>,
 ) -> Result<u8> {
     let model = models::directory(args.model.model_dir.as_deref())?;
     if !models::available(&model) {
+        drop(dashboard.take());
         eprintln!(
             "Model unavailable. Run tapes init --model-dir {} and then tapes transcribe {} --model-dir {}.",
             terminal_hint(&model),
@@ -337,6 +363,7 @@ fn process_session(
     let worker = match transcript::worker() {
         Ok(path) => path,
         Err(error) => {
+            drop(dashboard.take());
             eprintln!("tapes: {error}");
             return Ok(3);
         }
@@ -366,6 +393,9 @@ fn process_session(
     if tracks.len() == 2 {
         warnings.push("Approximate cross-track alignment from PipeWire callback timing. Remote speakers share one label.".into());
     }
+    if let Some(view) = dashboard.as_ref() {
+        view.phase(Phase::Processing);
+    }
     let result = transcript::export(
         Job {
             session_id: &manifest.id,
@@ -378,9 +408,11 @@ fn process_session(
             stop,
             force,
             warnings,
+            dashboard: dashboard.as_ref(),
         },
         &tracks,
     );
+    drop(dashboard.take());
     manifest.state = if result.is_ok() {
         State::Complete
     } else if before == State::Processing {
@@ -419,6 +451,15 @@ fn transcribe(args: TranscribeArgs) -> Result<u8> {
             return Err("raw recording requires tapes recover before transcription".into());
         }
         let output = args.output.as_deref().unwrap_or(&input);
+        let mut dashboard = Dashboard::start(
+            args.no_tui,
+            &manifest.title,
+            &input,
+            Phase::Processing,
+            false,
+            manifest.mic_only,
+            stop.clone(),
+        );
         let code = process_session(
             &input,
             output,
@@ -427,6 +468,7 @@ fn transcribe(args: TranscribeArgs) -> Result<u8> {
             &stop,
             args.force,
             None,
+            &mut dashboard,
         )?;
         if code == 0 {
             println!("{}", output.join("transcript.md").display());
@@ -458,6 +500,15 @@ fn transcribe(args: TranscribeArgs) -> Result<u8> {
     };
     session::private_dirs(&output)?;
     let _lock = session::lock(&output.join(".session.lock"))?;
+    let dashboard = Dashboard::start(
+        args.no_tui,
+        title,
+        &output,
+        Phase::Processing,
+        false,
+        false,
+        stop.clone(),
+    );
     let result = transcript::export(
         Job {
             session_id: output
@@ -473,9 +524,11 @@ fn transcribe(args: TranscribeArgs) -> Result<u8> {
             stop: &stop,
             force: args.force,
             warnings: Vec::new(),
+            dashboard: dashboard.as_ref(),
         },
         &[("audio file", "external", "Unknown", input.clone())],
     );
+    drop(dashboard);
     let code = process_code(result, &stop)?;
     if code == 0 {
         println!("{}", output.join("transcript.md").display());

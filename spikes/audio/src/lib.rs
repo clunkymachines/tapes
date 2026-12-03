@@ -18,7 +18,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,19 @@ pub struct RecordOptions<'a> {
     pub mic_only: bool,
     pub seconds: Option<u64>,
     pub stop: Option<Arc<AtomicBool>>,
+    pub monitor: Option<CaptureMonitor>,
+}
+
+pub type CaptureMonitor = Arc<dyn Fn(TrackSnapshot<'_>) + Send + Sync>;
+
+pub struct TrackSnapshot<'a> {
+    pub name: &'static str,
+    pub device: &'a str,
+    pub sample_rate: Option<u32>,
+    pub peak: Option<f32>,
+    pub dropped_frames: u64,
+    pub invalid_blocks: u64,
+    pub ready: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -274,6 +287,7 @@ struct Writer {
     pcm: BufWriter<File>,
     timings: BufWriter<File>,
     first_sync: bool,
+    meter: Option<Arc<AtomicU32>>,
 }
 
 impl Writer {
@@ -281,6 +295,17 @@ impl Writer {
         let mut wrote = false;
         while let Ok(mut packet) = self.data.pop() {
             if let Some(info) = packet.info.take() {
+                if let Some(meter) = &self.meter {
+                    let peak = packet
+                        .data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|bytes| f32::from_le_bytes(*bytes).abs())
+                        .filter(|value| value.is_finite())
+                        .fold(0.0_f32, f32::max);
+                    meter.fetch_max(peak.to_bits(), Ordering::Relaxed);
+                }
                 self.pcm.write_all(&packet.data)?;
                 writeln!(
                     self.timings,
@@ -424,10 +449,11 @@ struct Stream {
     status: Rc<RefCell<Status>>,
     target: Device,
     follow_default: bool,
+    meter: Option<Arc<AtomicU32>>,
 }
 
 impl Stream {
-    fn check(&self, graph: &Graph) -> Result<bool> {
+    fn check(&self, graph: &Graph, quiet: bool) -> Result<bool> {
         let target = &self.target;
         let name = target.track.name();
         let mut status = self.status.borrow_mut();
@@ -446,17 +472,19 @@ impl Stream {
         }
         if graph.verified(target, self.stream.node_id()) {
             if !status.linked {
-                let links: Vec<_> = graph
-                    .links
-                    .iter()
-                    .filter(|(_, link)| link.to == self.stream.node_id())
-                    .map(|(id, link)| (*id, link.output_port))
-                    .collect();
-                eprintln!(
-                    "{name}: verified node {} → stream {}, links/ports {links:?}",
-                    target.id,
-                    self.stream.node_id()
-                );
+                if !quiet {
+                    let links: Vec<_> = graph
+                        .links
+                        .iter()
+                        .filter(|(_, link)| link.to == self.stream.node_id())
+                        .map(|(id, link)| (*id, link.output_port))
+                        .collect();
+                    eprintln!(
+                        "{name}: verified node {} → stream {}, links/ports {links:?}",
+                        target.id,
+                        self.stream.node_id()
+                    );
+                }
                 status.linked = true;
             }
         } else if status.linked {
@@ -465,15 +493,17 @@ impl Stream {
         Ok(status.linked && status.saw_audio)
     }
 
-    fn report(&self) -> bool {
+    fn report(&self, quiet: bool) -> bool {
         let status = self.status.borrow();
-        eprintln!(
-            "{}: {} frames seen, {} discarded, {} invalid blocks",
-            self.target.track.name(),
-            status.frames,
-            status.dropped_frames,
-            status.invalid_blocks
-        );
+        if !quiet {
+            eprintln!(
+                "{}: {} frames seen, {} discarded, {} invalid blocks",
+                self.target.track.name(),
+                status.frames,
+                status.dropped_frames,
+                status.invalid_blocks
+            );
+        }
         status.saw_audio && status.dropped_frames == 0 && status.invalid_blocks == 0
     }
 }
@@ -485,6 +515,7 @@ fn stream(
     follow_default: bool,
     output: &Path,
     start: Instant,
+    quiet: bool,
 ) -> Result<(Stream, Writer)> {
     let name = target.track.name();
     let stream_name = format!("tapes-spike-{}-{name}", std::process::id());
@@ -561,12 +592,14 @@ fn stream(
                     status.error = Some("negotiated audio format changed".into());
                 }
             } else {
-                eprintln!(
-                    "{name}: negotiated F32LE, {} Hz, {} channels, positions {:?}",
-                    format.rate(),
-                    format.channels(),
-                    &format.position()[..format.channels() as usize]
-                );
+                if !quiet {
+                    eprintln!(
+                        "{name}: negotiated F32LE, {} Hz, {} channels, positions {:?}",
+                        format.rate(),
+                        format.channels(),
+                        &format.position()[..format.channels() as usize]
+                    );
+                }
                 status.format = Some(format);
             }
         })
@@ -593,12 +626,14 @@ fn stream(
             .open(output.join(format!("{name}.{suffix}")))
             .map(BufWriter::new)
     };
+    let meter = quiet.then(|| Arc::new(AtomicU32::new(0)));
     let mut writer = Writer {
         data: consumer,
         free: free_producer,
         pcm: file("f32le")?,
         timings: file("csv")?,
         first_sync: true,
+        meter: meter.clone(),
     };
     writeln!(
         writer.timings,
@@ -620,6 +655,7 @@ fn stream(
             status,
             target,
             follow_default,
+            meter,
         },
         writer,
     ))
@@ -638,7 +674,9 @@ fn capture(
         mic_only,
         seconds,
         stop,
+        monitor,
     } = options;
+    let quiet = monitor.is_some();
     let mut targets = vec![(graph.borrow().device(Track::Mic, mic)?, mic.is_none())];
     if !mic_only {
         targets.push((graph.borrow().device(Track::System, sink)?, sink.is_none()));
@@ -648,14 +686,24 @@ fn capture(
     let mut streams = Vec::new();
     let mut writers = Vec::new();
     for (target, follow_default) in targets {
-        eprintln!(
-            "{}: {} (node {}, serial {})",
-            target.track.name(),
-            target.name,
-            target.id,
-            target.serial
-        );
-        let (stream, writer) = stream(core, graph.clone(), target, follow_default, output, start)?;
+        if !quiet {
+            eprintln!(
+                "{}: {} (node {}, serial {})",
+                target.track.name(),
+                target.name,
+                target.id,
+                target.serial
+            );
+        }
+        let (stream, writer) = stream(
+            core,
+            graph.clone(),
+            target,
+            follow_default,
+            output,
+            start,
+            quiet,
+        )?;
         streams.push(stream);
         writers.push(writer);
     }
@@ -666,10 +714,12 @@ fn capture(
     {
         File::open(parent)?.sync_all()?;
     }
-    if mic_only {
-        eprintln!("Capturing the microphone.");
-    } else {
-        eprintln!("Capturing microphone and all audio on the selected sink.");
+    if !quiet {
+        if mic_only {
+            eprintln!("Capturing the microphone.");
+        } else {
+            eprintln!("Capturing microphone and all audio on the selected sink.");
+        }
     }
     let streams = Rc::new(streams);
     let failure = Rc::new(RefCell::new(None));
@@ -722,6 +772,7 @@ fn capture(
             let mainloop = mainloop.clone();
             let streams = streams.clone();
             let failure = failure.clone();
+            let last_update = Cell::new(Instant::now());
             move |_| {
                 if writer_failed.load(Ordering::Acquire)
                     || stop
@@ -734,13 +785,34 @@ fn capture(
                 let state = graph.borrow();
                 let mut ready = true;
                 for stream in streams.iter() {
-                    match stream.check(&state) {
+                    match stream.check(&state, quiet) {
                         Ok(stream_ready) => ready &= stream_ready,
                         Err(err) => {
                             *failure.borrow_mut() = Some(err.to_string());
                             mainloop.quit();
                             return;
                         }
+                    }
+                }
+                if let Some(monitor) = &monitor
+                    && last_update.get().elapsed() >= Duration::from_millis(200)
+                {
+                    last_update.set(Instant::now());
+                    for stream in streams.iter() {
+                        let status = stream.status.borrow();
+                        let peak = stream
+                            .meter
+                            .as_ref()
+                            .map(|meter| f32::from_bits(meter.swap(0, Ordering::Relaxed)));
+                        monitor(TrackSnapshot {
+                            name: stream.target.track.name(),
+                            device: &stream.target.name,
+                            sample_rate: status.format.map(|format| format.rate()),
+                            peak: peak.filter(|_| status.saw_audio),
+                            dropped_frames: status.dropped_frames,
+                            invalid_blocks: status.invalid_blocks,
+                            ready: status.linked && status.saw_audio,
+                        });
                     }
                 }
                 if ready {
@@ -770,7 +842,7 @@ fn capture(
     })?;
     let clean = streams
         .iter()
-        .map(Stream::report)
+        .map(|stream| stream.report(quiet))
         .fold(true, |clean, item| clean & item);
     if let Some(message) = failure.take() {
         return Err(message.into());

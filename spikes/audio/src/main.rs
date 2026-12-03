@@ -52,6 +52,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             mic_only: false,
             seconds,
             stop: None,
+            monitor: None,
         }),
     }
 }

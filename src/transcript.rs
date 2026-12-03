@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     fs::File,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-use crate::{Result, models, session};
+use crate::{Result, models, session, tui::Dashboard};
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Backend {
@@ -90,6 +90,7 @@ pub struct Job<'a> {
     pub stop: &'a AtomicBool,
     pub force: bool,
     pub warnings: Vec<String>,
+    pub dashboard: Option<&'a Dashboard>,
 }
 
 pub fn worker() -> Result<PathBuf> {
@@ -114,6 +115,16 @@ pub(crate) fn run_child(
     name: &str,
     deadline: Option<Duration>,
 ) -> Result<()> {
+    run_job_child(command, stop, name, deadline, None)
+}
+
+fn run_job_child(
+    command: &mut Command,
+    stop: &AtomicBool,
+    name: &str,
+    deadline: Option<Duration>,
+    dashboard: Option<&Dashboard>,
+) -> Result<()> {
     if stop.load(Ordering::Acquire) {
         return Err("processing cancelled".into());
     }
@@ -121,6 +132,22 @@ pub(crate) fn run_child(
         .process_group(0)
         .spawn()
         .map_err(|error| format!("cannot start {name}: {error}"))?;
+    if let Some(view) = dashboard {
+        view.worker(Some(child.id()));
+    }
+    let result = wait_for_child(&mut child, stop, name, deadline);
+    if let Some(view) = dashboard {
+        view.worker(None);
+    }
+    result
+}
+
+fn wait_for_child(
+    child: &mut std::process::Child,
+    stop: &AtomicBool,
+    name: &str,
+    deadline: Option<Duration>,
+) -> Result<()> {
     let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
@@ -146,6 +173,7 @@ pub(crate) fn run_child(
 
 fn transcribe_track(
     job: &Job<'_>,
+    label: &str,
     source: &Path,
     temp: &Path,
 ) -> Result<(WorkerResult, &'static str, Option<String>)> {
@@ -153,7 +181,11 @@ fn transcribe_track(
     if !fs::metadata(source)?.is_file() {
         return Err("audio input must be a regular file".into());
     }
-    run_child(
+    if let Some(view) = job.dashboard {
+        view.stage(format!("Preparing {label}"), None);
+    }
+    run_logged(
+        job,
         Command::new("ffmpeg")
             .args([
                 "-nostdin",
@@ -177,7 +209,7 @@ fn transcribe_track(
             ])
             .arg(&wav)
             .stdout(Stdio::null()),
-        job.stop,
+        &temp.join("ffmpeg.log"),
         "FFmpeg",
         None,
     )?;
@@ -186,15 +218,19 @@ fn transcribe_track(
         Backend::Auto | Backend::Vulkan => "vulkan",
         Backend::Cpu => "cpu",
     };
-    match transcribe_backend(job, &wav, &output, preferred) {
+    match transcribe_backend(job, label, &wav, &output, preferred) {
         Ok(result) => Ok((result, preferred, None)),
         Err(error) if matches!(job.backend, Backend::Auto) => {
             if job.stop.load(Ordering::Acquire) {
                 return Err(error);
             }
             let reason = error.to_string();
-            eprintln!("Vulkan unavailable for this track ({reason}); retrying on CPU.");
-            transcribe_backend(job, &wav, &output, "cpu")
+            if let Some(view) = job.dashboard {
+                view.note(format!("Vulkan failed on {label}. Retrying on CPU."));
+            } else {
+                eprintln!("Vulkan unavailable for this track ({reason}); retrying on CPU.");
+            }
+            transcribe_backend(job, label, &wav, &output, "cpu")
                 .map(|result| (result, "cpu", Some(reason)))
         }
         Err(error) => Err(error),
@@ -203,18 +239,30 @@ fn transcribe_track(
 
 fn transcribe_backend(
     job: &Job<'_>,
+    label: &str,
     wav: &Path,
     output: &Path,
     backend: &'static str,
 ) -> Result<WorkerResult> {
-    eprintln!("Transcribing audio ({backend})…");
     let mut command = Command::new(job.worker);
     command
         .args(["asr", backend])
         .arg(job.model)
         .arg(wav)
         .arg("--windowed")
-        .stdout(File::create(&output)?);
+        .stdout(File::create(output)?);
+    if let Some(view) = job.dashboard {
+        let progress = output.with_file_name("progress.json");
+        match fs::remove_file(&progress) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        command.env("TAPES_WORKER_PROGRESS_FILE", &progress);
+        view.stage(format!("Transcribing {label} ({backend})"), Some(progress));
+    } else {
+        eprintln!("Transcribing audio ({backend})…");
+    }
     if let Some(threads) = job.threads {
         command.env("RAYON_NUM_THREADS", threads.to_string());
     } else if env::var_os("RAYON_NUM_THREADS").is_none() {
@@ -228,12 +276,54 @@ fn transcribe_backend(
     } else {
         None
     };
-    run_child(&mut command, job.stop, "inference worker", deadline)?;
+    run_logged(
+        job,
+        &mut command,
+        &output.with_extension("log"),
+        "inference worker",
+        deadline,
+    )?;
     let result: WorkerResult = serde_json::from_reader(File::open(output)?)?;
     if backend == "vulkan" && result.open_drm_render_nodes.is_empty() {
         return Err("the worker did not report a hardware render node; try --backend cpu".into());
     }
     Ok(result)
+}
+
+fn run_logged(
+    job: &Job<'_>,
+    command: &mut Command,
+    log: &Path,
+    name: &str,
+    deadline: Option<Duration>,
+) -> Result<()> {
+    if job.dashboard.is_some() {
+        command.stderr(File::create(log)?);
+    }
+    run_job_child(command, job.stop, name, deadline, job.dashboard).map_err(|error| {
+        if job.dashboard.is_none() || job.stop.load(Ordering::Acquire) {
+            return error;
+        }
+        match last_log_line(log) {
+            Some(detail) => format!("{error}: {detail}").into(),
+            None => error,
+        }
+    })
+}
+
+fn last_log_line(log: &Path) -> Option<String> {
+    let mut file = File::open(log).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(1024);
+    file.seek(std::io::SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(1024).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let line = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    Some(line.chars().filter(|ch| !ch.is_control()).collect())
 }
 
 fn configure_vulkan(command: &mut Command) {
@@ -321,6 +411,7 @@ fn hash_file_stamp(hash: &mut Sha256, path: &Path) -> Result<()> {
 fn load_checkpoint(
     path: &Path,
     key: &str,
+    quiet: bool,
 ) -> Result<Option<(WorkerResult, String, Option<String>)>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -328,10 +419,12 @@ fn load_checkpoint(
         Err(error) => return Err(error.into()),
     };
     if !metadata.file_type().is_file() {
-        eprintln!(
-            "Ignoring non-regular transcription checkpoint {}",
-            path.display()
-        );
+        if !quiet {
+            eprintln!(
+                "Ignoring non-regular transcription checkpoint {}",
+                path.display()
+            );
+        }
         return Ok(None);
     }
     let bytes = fs::read(path)?;
@@ -342,10 +435,12 @@ fn load_checkpoint(
             checkpoint.fallback_reason,
         ))),
         _ => {
-            eprintln!(
-                "Ignoring stale or invalid transcription checkpoint {}",
-                path.display()
-            );
+            if !quiet {
+                eprintln!(
+                    "Ignoring stale or invalid transcription checkpoint {}",
+                    path.display()
+                );
+            }
             Ok(None)
         }
     }
@@ -431,25 +526,35 @@ pub fn export(job: Job<'_>, tracks: &[(&str, &'static str, &'static str, PathBuf
         warnings: job.warnings.clone(),
     };
     for (label, track, speaker, path) in tracks {
+        if let Some(view) = job.dashboard {
+            view.stage(format!("Checking {label}"), None);
+        }
         let checkpoint_path = checkpoint_dir.join(format!("{track}.json"));
         let key = checkpoint_key(&job, track, path)?;
-        let (result, backend, fallback_reason) =
-            if let Some(cached) = load_checkpoint(&checkpoint_path, &key)? {
-                eprintln!("Reusing completed transcription for {label}.");
-                cached
+        let (result, backend, fallback_reason) = if let Some(cached) =
+            load_checkpoint(&checkpoint_path, &key, job.dashboard.is_some())?
+        {
+            if let Some(view) = job.dashboard {
+                view.stage(format!("Reusing {label} ({})", cached.1), None);
             } else {
+                eprintln!("Reusing completed transcription for {label}.");
+            }
+            cached
+        } else {
+            if job.dashboard.is_none() {
                 eprintln!("Processing {label}…");
-                let (result, backend, fallback_reason) =
-                    transcribe_track(&job, path, temporary.path())?;
-                save_checkpoint(
-                    &checkpoint_path,
-                    key,
-                    backend,
-                    fallback_reason.clone(),
-                    &result,
-                )?;
-                (result, backend.to_owned(), fallback_reason)
-            };
+            }
+            let (result, backend, fallback_reason) =
+                transcribe_track(&job, label, path, temporary.path())?;
+            save_checkpoint(
+                &checkpoint_path,
+                key,
+                backend,
+                fallback_reason.clone(),
+                &result,
+            )?;
+            (result, backend.to_owned(), fallback_reason)
+        };
         if let Some(reason) = fallback_reason {
             trans.warnings.push(format!(
                 "{label}: Vulkan failed; transcription used CPU instead ({reason})"
@@ -479,6 +584,9 @@ pub fn export(job: Job<'_>, tracks: &[(&str, &'static str, &'static str, PathBuf
     }
     if job.stop.load(Ordering::Acquire) {
         return Err("processing cancelled".into());
+    }
+    if let Some(view) = job.dashboard {
+        view.stage("Saving transcripts".into(), None);
     }
     let outputs = [
         ("transcript.md", markdown(job.title, &trans).into_bytes()),
@@ -617,11 +725,12 @@ mod tests {
             &result,
         )
         .unwrap();
-        let (cached, backend, fallback) = load_checkpoint(&path, "input-a").unwrap().unwrap();
+        let (cached, backend, fallback) =
+            load_checkpoint(&path, "input-a", false).unwrap().unwrap();
         assert_eq!(cached.audio_seconds, 4.5);
         assert_eq!(cached.segments[0].text, "A completed segment");
         assert_eq!(backend, "cpu");
         assert_eq!(fallback.as_deref(), Some("Vulkan initialization failed"));
-        assert!(load_checkpoint(&path, "input-b").unwrap().is_none());
+        assert!(load_checkpoint(&path, "input-b", false).unwrap().is_none());
     }
 }

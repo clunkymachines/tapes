@@ -1,11 +1,12 @@
 use clap::{Parser, ValueEnum};
 use parakeet_rs::{
-    sortformer::{DiarizationConfig, Sortformer, SpeakerSegment, StreamingProfile},
     ExecutionConfig, ExecutionProvider, ParakeetTDT, TimestampMode, Transcriber,
     TranscriptionResult,
+    sortformer::{DiarizationConfig, Sortformer, SpeakerSegment, StreamingProfile},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
+    env,
     error::Error,
     fs,
     path::{Path, PathBuf},
@@ -80,18 +81,23 @@ fn transcribe_windows(args: &Args, backend: &str, provider: ExecutionProvider) -
         return Err("windowed processing is only available for ASR".into());
     }
     let mut wav = hound::WavReader::open(&args.audio)?;
-    let total_windows = (wav.duration() as usize).div_ceil(SAMPLE_RATE as usize * 30);
+    let total_samples = u64::from(wav.duration());
+    let total_windows = (total_samples as usize).div_ceil(SAMPLE_RATE as usize * 30);
+    let progress = env::var_os("TAPES_WORKER_PROGRESS_FILE").map(PathBuf::from);
     let mut samples = read_samples(&mut wav, SAMPLE_RATE as usize * 30)?;
     if samples.is_empty() {
         return Err("expected nonempty audio".into());
     }
+    report_progress(progress.as_deref(), total_samples, 0);
     let config = ExecutionConfig::new().with_execution_provider(provider);
     let mut model = ParakeetTDT::from_pretrained(&args.model, Some(config))?;
     let mut segments = Vec::new();
     let mut offset = 0.0;
     let mut completed_windows = 0;
+    let mut completed_samples = 0;
     while !samples.is_empty() {
         completed_windows += 1;
+        completed_samples += samples.len() as u64;
         let duration = samples.len() as f64 / f64::from(SAMPLE_RATE);
         if samples.iter().any(|sample| sample.abs() > 0.0001) {
             let output =
@@ -112,6 +118,7 @@ fn transcribe_windows(args: &Args, backend: &str, provider: ExecutionProvider) -
             }
         }
         offset += duration;
+        report_progress(progress.as_deref(), total_samples, completed_samples);
         eprintln!(
             "Inference progress: {completed_windows}/{total_windows} windows ({:.0}%)",
             completed_windows as f64 / total_windows as f64 * 100.0
@@ -125,6 +132,21 @@ fn transcribe_windows(args: &Args, backend: &str, provider: ExecutionProvider) -
         )?
     );
     Ok(())
+}
+
+fn report_progress(path: Option<&Path>, total_samples: u64, completed_samples: u64) {
+    let Some(path) = path else { return };
+    let temporary = path.with_extension("tmp");
+    let progress = json!({
+        "version": 1,
+        "total_samples": total_samples,
+        "completed_samples": completed_samples,
+    });
+    if let Err(error) =
+        fs::write(&temporary, progress.to_string()).and_then(|_| fs::rename(&temporary, path))
+    {
+        eprintln!("Could not report inference progress ({error})");
+    }
 }
 
 enum Engine {

@@ -49,7 +49,15 @@ tapes init
 tapes record "Project sync"
 ```
 
-The recording runs in the foreground. Press **Ctrl+C** when the meeting ends, or run `tapes stop` from another terminal. Tapes saves the session under `~/Meetings/` and starts local transcription when recording stops.
+The recording runs in the foreground. In an interactive terminal, Tapes shows live audio levels, the selected devices, dropped frames, disk space, and available CPU, RAM, and GPU metrics.
+
+<img src="docs/images/recording.png" alt="Tapes recording dashboard showing microphone and system audio levels and hardware usage" width="720">
+
+Press **S**, **Q**, or **Ctrl+C** to finish recording and start transcription. Press **R** to save the audio and skip transcription, or run `tapes stop` from another terminal to finish with the original recording options. Tapes saves the session under `~/Meetings/`.
+
+During transcription, the dashboard shows the track, backend, and progress through the audio. Press **Q** or **Ctrl+C** to cancel transcription and keep the recording. Use `--no-tui` on `record` or `transcribe` for plain text, or set `NO_COLOR=1` for a dashboard without colors. Tapes uses plain text automatically when output is redirected.
+
+<img src="docs/images/transcription.png" alt="Tapes transcription dashboard showing progress and hardware usage" width="720">
 
 To capture audio without starting transcription automatically, add `--record-only`:
 
