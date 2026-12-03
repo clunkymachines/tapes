@@ -432,7 +432,8 @@ impl Renderer {
             let block = Block::default()
                 .title(title)
                 .borders(Borders::ALL)
-                .border_type(BorderType::Plain);
+                .border_type(BorderType::Rounded)
+                .border_style(accent(Color::Cyan));
             if self.unicode {
                 block
             } else {
@@ -560,11 +561,12 @@ impl Renderer {
                     } else {
                         format!("{db:.0} dBFS")
                     };
-                    format!(
-                        "[{}{}]  {label}",
-                        "#".repeat(filled),
-                        "-".repeat(20 - filled)
-                    )
+                    let (on, off) = if self.unicode {
+                        ("━", "─")
+                    } else {
+                        ("#", "-")
+                    };
+                    format!("{}{}  {label}", on.repeat(filled), off.repeat(20 - filled))
                 });
                 let health = if !track.ready {
                     "Connecting"
@@ -575,10 +577,14 @@ impl Renderer {
                 } else {
                     "OK"
                 };
-                audio.push(Line::from(format!(
-                    "  {meter}   {health}   Drops: {}",
-                    track.dropped_frames
-                )));
+                audio.push(Line::styled(
+                    format!("  {meter}   {health}   Drops: {}", track.dropped_frames),
+                    accent(if health == "Degraded" || health == "Clipping" {
+                        Color::LightRed
+                    } else {
+                        Color::LightGreen
+                    }),
+                ));
             }
             if !self.mic_only {
                 audio.push(Line::from(
