@@ -39,11 +39,39 @@ struct WorkerResult {
     segments: Vec<WorkerSegment>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct WorkerSegment {
     start_seconds: f64,
     end_seconds: f64,
     text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    words: Vec<TimedWord>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct TimedWord {
+    start_seconds: f64,
+    end_seconds: f64,
+    text: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Diarization {
+    sample_rate_hz: u32,
+    intervals: Vec<SpeakerInterval>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DiarizationCheckpoint {
+    key: String,
+    result: Diarization,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SpeakerInterval {
+    start_sample: u64,
+    end_sample: u64,
+    speaker_id: usize,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -61,7 +89,7 @@ struct Segment {
     start_ms: u64,
     end_ms: u64,
     track: &'static str,
-    speaker: &'static str,
+    speaker: String,
     backend: String,
     text: String,
 }
@@ -75,6 +103,8 @@ struct Transcript<'a> {
     backend: &'static str,
     model: &'static str,
     model_revision: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diarization_model: Option<&'static str>,
     segments: Vec<Segment>,
     warnings: Vec<String>,
 }
@@ -91,6 +121,7 @@ pub struct Job<'a> {
     pub force: bool,
     pub warnings: Vec<String>,
     pub dashboard: Option<&'a Dashboard>,
+    pub diarization: bool,
 }
 
 pub fn worker() -> Result<PathBuf> {
@@ -178,11 +209,37 @@ fn transcribe_track(
     temp: &Path,
 ) -> Result<(WorkerResult, &'static str, Option<String>)> {
     let wav = temp.join("audio.wav");
-    if !fs::metadata(source)?.is_file() {
-        return Err("audio input must be a regular file".into());
-    }
     if let Some(view) = job.dashboard {
         view.stage(format!("Preparing {label}"), None);
+    }
+    normalize_audio(job, source, &wav)?;
+    let output = temp.join("worker.json");
+    let preferred = match job.backend {
+        Backend::Auto | Backend::Vulkan => "vulkan",
+        Backend::Cpu => "cpu",
+    };
+    match transcribe_backend(job, label, &wav, &output, preferred) {
+        Ok(result) => Ok((result, preferred, None)),
+        Err(error) if matches!(job.backend, Backend::Auto) => {
+            if job.stop.load(Ordering::Acquire) {
+                return Err(error);
+            }
+            let reason = error.to_string();
+            if let Some(view) = job.dashboard {
+                view.note(format!("Vulkan failed on {label}. Retrying on CPU."));
+            } else {
+                eprintln!("Vulkan unavailable for this track ({reason}); retrying on CPU.");
+            }
+            transcribe_backend(job, label, &wav, &output, "cpu")
+                .map(|result| (result, "cpu", Some(reason)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn normalize_audio(job: &Job<'_>, source: &Path, wav: &Path) -> Result<()> {
+    if !fs::metadata(source)?.is_file() {
+        return Err("audio input must be a regular file".into());
     }
     run_logged(
         job,
@@ -207,34 +264,12 @@ fn transcribe_track(
                 "-c:a",
                 "pcm_s16le",
             ])
-            .arg(&wav)
+            .arg(wav)
             .stdout(Stdio::null()),
-        &temp.join("ffmpeg.log"),
+        &wav.with_extension("ffmpeg.log"),
         "FFmpeg",
         None,
-    )?;
-    let output = temp.join("worker.json");
-    let preferred = match job.backend {
-        Backend::Auto | Backend::Vulkan => "vulkan",
-        Backend::Cpu => "cpu",
-    };
-    match transcribe_backend(job, label, &wav, &output, preferred) {
-        Ok(result) => Ok((result, preferred, None)),
-        Err(error) if matches!(job.backend, Backend::Auto) => {
-            if job.stop.load(Ordering::Acquire) {
-                return Err(error);
-            }
-            let reason = error.to_string();
-            if let Some(view) = job.dashboard {
-                view.note(format!("Vulkan failed on {label}. Retrying on CPU."));
-            } else {
-                eprintln!("Vulkan unavailable for this track ({reason}); retrying on CPU.");
-            }
-            transcribe_backend(job, label, &wav, &output, "cpu")
-                .map(|result| (result, "cpu", Some(reason)))
-        }
-        Err(error) => Err(error),
-    }
+    )
 }
 
 fn transcribe_backend(
@@ -461,15 +496,7 @@ fn save_checkpoint(
         result: WorkerResult {
             audio_seconds: result.audio_seconds,
             open_drm_render_nodes: result.open_drm_render_nodes.clone(),
-            segments: result
-                .segments
-                .iter()
-                .map(|segment| WorkerSegment {
-                    start_seconds: segment.start_seconds,
-                    end_seconds: segment.end_seconds,
-                    text: segment.text.clone(),
-                })
-                .collect(),
+            segments: result.segments.clone(),
         },
     })?;
     session::atomic_write(path, &bytes)
@@ -502,6 +529,136 @@ pub fn check_outputs(output: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+fn diarize_system(
+    job: &Job<'_>,
+    source: &Path,
+    temp: &Path,
+    checkpoints: &Path,
+    audio_key: &str,
+) -> Result<Diarization> {
+    let model_dir = models::diarization_directory(None)?;
+    if !models::diarization_available(&model_dir) {
+        return Err("model unavailable; run tapes models fetch diarization".into());
+    }
+    let model = model_dir.join(models::DIARIZATION_FILE).canonicalize()?;
+    let mut hash = Sha256::new();
+    hash.update(audio_key);
+    hash.update(models::REVISION);
+    hash.update(model.as_os_str().as_encoded_bytes());
+    hash_file_stamp(&mut hash, &model)?;
+    let key = format!("{:x}", hash.finalize());
+    let cache = checkpoints.join("diarization.json");
+    if let Ok(bytes) = fs::read(&cache)
+        && let Ok(cached) = serde_json::from_slice::<DiarizationCheckpoint>(&bytes)
+        && cached.key == key
+    {
+        return Ok(cached.result);
+    }
+    let wav = temp.join("diarization.wav");
+    normalize_audio(job, source, &wav)?;
+    let output = temp.join("diarization.json");
+    let mut command = Command::new(job.worker);
+    command
+        .args(["diarization", "cpu"])
+        .arg(model)
+        .arg(&wav)
+        .arg("--intervals")
+        .stdout(File::create(&output)?);
+    let threads = job.threads.map_or_else(
+        || thread::available_parallelism().map_or(1, |n| n.get().min(4)),
+        |threads| threads as usize,
+    );
+    command.env("RAYON_NUM_THREADS", threads.to_string());
+    run_logged(
+        job,
+        &mut command,
+        &output.with_extension("log"),
+        "speaker detection",
+        None,
+    )?;
+    let result: Diarization = serde_json::from_reader(File::open(output)?)?;
+    if result.sample_rate_hz != 16_000
+        || result.intervals.iter().any(|interval| {
+            interval.end_sample <= interval.start_sample || interval.speaker_id >= 8
+        })
+    {
+        return Err("invalid speaker intervals returned by the worker".into());
+    }
+    let cached = DiarizationCheckpoint { key, result };
+    session::atomic_write(&cache, &serde_json::to_vec(&cached)?)?;
+    Ok(cached.result)
+}
+
+fn attribute_words(
+    segment: WorkerSegment,
+    diarization: &Diarization,
+) -> Vec<(f64, f64, String, String)> {
+    let Some(spans) = word_spans(&segment) else {
+        return vec![(
+            segment.start_seconds,
+            segment.end_seconds,
+            "Remote (uncertain)".into(),
+            segment.text,
+        )];
+    };
+    let mut parts: Vec<(f64, f64, String, std::ops::Range<usize>)> = Vec::new();
+    for (word, span) in spans {
+        let middle = ((word.start_seconds + word.end_seconds)
+            * 0.5
+            * f64::from(diarization.sample_rate_hz)) as u64;
+        let mut active = diarization
+            .intervals
+            .iter()
+            .filter(|interval| interval.start_sample <= middle && middle < interval.end_sample);
+        let speaker = match active.next() {
+            Some(first) if active.all(|interval| interval.speaker_id == first.speaker_id) => {
+                format!("Speaker {}", first.speaker_id + 1)
+            }
+            _ => "Remote (uncertain)".into(),
+        };
+        if let Some((_, end, previous, combined)) = parts.last_mut()
+            && (*previous == speaker || combined.end == span.start)
+        {
+            *end = end.max(word.end_seconds);
+            combined.end = span.end;
+        } else {
+            parts.push((word.start_seconds, word.end_seconds, speaker, span));
+        }
+    }
+    parts
+        .into_iter()
+        .map(|(start, end, speaker, span)| (start, end, speaker, segment.text[span].to_owned()))
+        .collect()
+}
+
+fn word_spans(segment: &WorkerSegment) -> Option<Vec<(&TimedWord, std::ops::Range<usize>)>> {
+    // Parakeet can report a timestamp for punctuation attached to a word.
+    // Map tokens back to the original text so speaker boundaries preserve spacing.
+    let mut letters = segment
+        .text
+        .char_indices()
+        .filter(|(_, c)| !c.is_whitespace())
+        .peekable();
+    let mut spans = Vec::new();
+    for word in &segment.words {
+        let mut token = word.text.chars().filter(|c| !c.is_whitespace()).peekable();
+        if token.peek().is_none() {
+            continue;
+        }
+        let start = letters.peek()?.0;
+        let mut end = start;
+        for expected in token {
+            let (index, actual) = letters.next()?;
+            if expected != actual {
+                return None;
+            }
+            end = index + actual.len_utf8();
+        }
+        spans.push((word, start..end));
+    }
+    (letters.next().is_none() && !spans.is_empty()).then_some(spans)
+}
+
 pub fn export(job: Job<'_>, tracks: &[(&str, &'static str, &'static str, PathBuf)]) -> Result<()> {
     check_outputs(job.output, job.force)?;
     let temporary = tempfile::tempdir_in(job.output)?;
@@ -522,12 +679,13 @@ pub fn export(job: Job<'_>, tracks: &[(&str, &'static str, &'static str, PathBuf
         backend: job.backend.name(),
         model: models::MODEL_NAME,
         model_revision: models::REVISION,
+        diarization_model: None,
         segments: Vec::new(),
         warnings: job.warnings.clone(),
     };
-    for (label, track, speaker, path) in tracks {
+    for (index, (label, track, speaker, path)) in tracks.iter().enumerate() {
         if let Some(view) = job.dashboard {
-            view.stage(format!("Checking {label}"), None);
+            view.audio_track(index, tracks.len(), label);
         }
         let checkpoint_path = checkpoint_dir.join(format!("{track}.json"));
         let key = checkpoint_key(&job, track, path)?;
@@ -548,7 +706,7 @@ pub fn export(job: Job<'_>, tracks: &[(&str, &'static str, &'static str, PathBuf
                 transcribe_track(&job, label, path, temporary.path())?;
             save_checkpoint(
                 &checkpoint_path,
-                key,
+                key.clone(),
                 backend,
                 fallback_reason.clone(),
                 &result,
@@ -562,18 +720,55 @@ pub fn export(job: Job<'_>, tracks: &[(&str, &'static str, &'static str, PathBuf
         }
         let duration_ms = millis(result.audio_seconds);
         trans.duration_ms = trans.duration_ms.max(duration_ms);
+        let diarization = if job.diarization && *track == "system" {
+            if let Some(view) = job.dashboard {
+                view.finishing_stage("Detecting remote speakers (CPU)");
+            } else {
+                eprintln!("Detecting remote speakers (CPU)…");
+            }
+            match diarize_system(&job, path, temporary.path(), &checkpoint_dir, &key) {
+                Ok(result) => {
+                    trans.diarization_model = Some(models::DIARIZATION_MODEL);
+                    Some(result)
+                }
+                Err(error) if job.stop.load(Ordering::Acquire) => return Err(error),
+                Err(error) => {
+                    let warning = format!("Remote speakers share one label: {error}");
+                    if let Some(view) = job.dashboard {
+                        view.note(warning.clone());
+                    } else {
+                        eprintln!("tapes: {warning}");
+                    }
+                    trans.warnings.push(warning);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         for item in result.segments {
-            let start_ms = millis(item.start_seconds).min(duration_ms);
-            let end_ms = millis(item.end_seconds).clamp(start_ms, duration_ms);
-            trans.segments.push(Segment {
-                id: String::new(),
-                start_ms,
-                end_ms,
-                track,
-                speaker,
-                backend: backend.clone(),
-                text: item.text,
-            });
+            let parts = match &diarization {
+                Some(voices) => attribute_words(item, voices),
+                None => vec![(
+                    item.start_seconds,
+                    item.end_seconds,
+                    (*speaker).into(),
+                    item.text,
+                )],
+            };
+            for (start, end, speaker, text) in parts {
+                let start_ms = millis(start).min(duration_ms);
+                let end_ms = millis(end).clamp(start_ms, duration_ms);
+                trans.segments.push(Segment {
+                    id: String::new(),
+                    start_ms,
+                    end_ms,
+                    track,
+                    speaker,
+                    backend: backend.clone(),
+                    text,
+                });
+            }
         }
     }
     trans
@@ -586,7 +781,7 @@ pub fn export(job: Job<'_>, tracks: &[(&str, &'static str, &'static str, PathBuf
         return Err("processing cancelled".into());
     }
     if let Some(view) = job.dashboard {
-        view.stage("Saving transcripts".into(), None);
+        view.finishing_stage("Saving transcripts");
     }
     let outputs = [
         ("transcript.md", markdown(job.title, &trans).into_bytes()),
@@ -714,6 +909,7 @@ mod tests {
                 start_seconds: 0.25,
                 end_seconds: 1.5,
                 text: "A completed segment".into(),
+                words: Vec::new(),
             }],
         };
 

@@ -56,6 +56,7 @@ struct View {
     note: String,
     worker: Option<u32>,
     progress: Option<(PathBuf, Instant)>,
+    audio_tracks: Option<(usize, usize, String)>,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +105,7 @@ impl Dashboard {
             note: String::new(),
             worker: None,
             progress: None,
+            audio_tracks: None,
         }));
         let save_only = Arc::new(AtomicBool::new(record_only));
         let done = Arc::new(AtomicBool::new(false));
@@ -210,6 +212,21 @@ impl Dashboard {
         let mut view = self.view.lock().unwrap();
         view.stage = text;
         view.progress = progress.map(|path| (path, Instant::now()));
+    }
+
+    pub fn audio_track(&self, index: usize, total: usize, label: &str) {
+        let mut view = self.view.lock().unwrap();
+        view.stage = format!("Checking {label}");
+        view.progress = None;
+        view.note.clear();
+        view.audio_tracks = Some((index, total, label.to_owned()));
+    }
+
+    pub fn finishing_stage(&self, text: &str) {
+        let mut view = self.view.lock().unwrap();
+        view.stage = text.to_owned();
+        view.progress = None;
+        view.audio_tracks = None;
     }
 
     pub fn note(&self, message: String) {
@@ -490,28 +507,47 @@ impl Renderer {
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::from(view.stage.as_str()),
-                    Line::from(crate::models::MODEL_NAME),
+                    Line::from(view.audio_tracks.as_ref().map_or_else(
+                        String::new,
+                        |(index, total, label)| {
+                            format!("Audio track {}/{total} · {label}", index + 1)
+                        },
+                    )),
                 ]),
                 details,
             );
-            if let Some((path, started)) = &view.progress
-                && let Ok(bytes) = fs::read(path)
-                && let Ok(progress) = serde_json::from_slice::<Progress>(&bytes)
-                && progress.version == 1
-                && progress.total_samples > 0
-                && progress.completed_samples <= progress.total_samples
-            {
-                let ratio = progress.completed_samples as f64 / progress.total_samples as f64;
-                let audio = progress.completed_samples as f64 / 16000.0;
-                let label = if ratio > 0.0 && ratio < 1.0 && audio >= 60.0 {
-                    format!(
-                        "{:.0}%  ETA ~{}",
-                        ratio * 100.0,
-                        clock((started.elapsed().as_secs_f64() * (1.0 - ratio) / ratio) as u64)
-                    )
-                } else {
-                    format!("{:.0}%", ratio * 100.0)
-                };
+            if let Some((index, total, _)) = view.audio_tracks.as_ref() {
+                let progress = view
+                    .progress
+                    .as_ref()
+                    .and_then(|(path, started)| {
+                        let progress: Progress =
+                            serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+                        (progress.version == 1
+                            && progress.total_samples > 0
+                            && progress.completed_samples <= progress.total_samples)
+                            .then(|| {
+                                let ratio = progress.completed_samples as f64
+                                    / progress.total_samples as f64;
+                                let eta = (ratio < 1.0 && progress.completed_samples >= 960_000)
+                                    .then(|| {
+                                        clock(
+                                            (started.elapsed().as_secs_f64() * (1.0 - ratio)
+                                                / ratio)
+                                                as u64,
+                                        )
+                                    });
+                                (ratio, eta)
+                            })
+                    })
+                    .unwrap_or((0.0, None));
+                let (track_ratio, eta) = progress;
+                let ratio = (*index as f64 + track_ratio) / *total as f64;
+                let percent = format!("Audio {:.0}%", ratio * 100.0);
+                let label = eta.map_or_else(
+                    || percent.clone(),
+                    |eta| format!("{percent}  Track ETA ~{eta}"),
+                );
                 if self.unicode {
                     frame.render_widget(
                         Gauge::default()

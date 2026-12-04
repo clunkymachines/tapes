@@ -91,7 +91,18 @@ enum ModelAction {
         json: bool,
     },
     /// Fetch or verify the pinned model assets.
-    Fetch(ModelArgs),
+    Fetch {
+        #[arg(value_enum, default_value = "asr")]
+        model: ModelKind,
+        #[command(flatten)]
+        args: ModelArgs,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ModelKind {
+    Asr,
+    Diarization,
 }
 
 #[derive(Args)]
@@ -107,6 +118,9 @@ struct InferenceArgs {
     backend: Backend,
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     threads: Option<u32>,
+    /// Skip identifying remote speakers on the system track.
+    #[arg(long)]
+    no_diarization: bool,
     #[command(flatten)]
     model: ModelArgs,
 }
@@ -391,7 +405,7 @@ fn process_session(
     }
     let mut warnings = manifest.warnings.clone();
     if tracks.len() == 2 {
-        warnings.push("Approximate cross-track alignment from PipeWire callback timing. Remote speakers share one label.".into());
+        warnings.push("Approximate cross-track alignment from PipeWire callback timing.".into());
     }
     if let Some(view) = dashboard.as_ref() {
         view.phase(Phase::Processing);
@@ -409,6 +423,7 @@ fn process_session(
             force,
             warnings,
             dashboard: dashboard.as_ref(),
+            diarization: !args.no_diarization,
         },
         &tracks,
     );
@@ -525,6 +540,7 @@ fn transcribe(args: TranscribeArgs) -> Result<u8> {
             force: args.force,
             warnings: Vec::new(),
             dashboard: dashboard.as_ref(),
+            diarization: false,
         },
         &[("audio file", "external", "Unknown", input.clone())],
     );
@@ -616,24 +632,42 @@ fn doctor(json: bool) -> Result<()> {
 }
 
 fn list_models(json: bool) -> Result<()> {
-    let path = models::directory(None)?;
-    let installed = models::available(&path);
-    let status = if installed {
-        "installed"
-    } else if path.exists() {
-        "incomplete"
-    } else {
-        "not installed"
+    let asr = models::directory(None)?;
+    let diarization = models::diarization_directory(None)?;
+    let entries = [
+        (models::MODEL_NAME, models::available(&asr), asr),
+        (
+            models::DIARIZATION_MODEL,
+            models::diarization_available(&diarization),
+            diarization,
+        ),
+    ];
+    let status = |path: &Path, installed| {
+        if installed {
+            "installed"
+        } else if path.exists() {
+            "incomplete"
+        } else {
+            "not installed"
+        }
     };
     if json {
-        return print_json(&serde_json::json!({"models": [{
-            "name": models::MODEL_NAME,
-            "revision": models::REVISION,
-            "status": status,
-            "path": path,
-        }]}));
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(name, installed, path)| {
+                serde_json::json!({
+                    "name": name,
+                    "revision": models::REVISION,
+                    "status": status(path, *installed),
+                    "path": path,
+                })
+            })
+            .collect();
+        return print_json(&serde_json::json!({"models": entries}));
     }
-    println!("{}\t{}\t{}", models::MODEL_NAME, status, path.display());
+    for (name, installed, path) in entries {
+        println!("{name}\t{}\t{}", status(&path, installed), path.display());
+    }
     Ok(())
 }
 
@@ -874,7 +908,18 @@ fn run(cli: Cli) -> Result<u8> {
         Action::Init(args) => fetch_model(args, cli.offline)?,
         Action::Models { command } => match command {
             ModelAction::List { json } => list_models(json)?,
-            ModelAction::Fetch(args) => fetch_model(args, cli.offline)?,
+            ModelAction::Fetch {
+                model: ModelKind::Asr,
+                args,
+            } => fetch_model(args, cli.offline)?,
+            ModelAction::Fetch {
+                model: ModelKind::Diarization,
+                args,
+            } => {
+                let path = models::diarization_directory(args.model_dir.as_deref())?;
+                models::install_diarization(&path, cli.offline)?;
+                println!("{}", path.display());
+            }
         },
         Action::Devices { json } => devices(json)?,
         Action::Doctor { json } => doctor(json)?,

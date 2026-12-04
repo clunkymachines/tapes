@@ -42,6 +42,9 @@ struct Args {
     /// Process consecutive 30-second windows with one loaded ASR model.
     #[arg(long, conflicts_with = "runs")]
     windowed: bool,
+    /// Run speaker diarization once and emit the intervals as JSON.
+    #[arg(long, conflicts_with_all = ["runs", "windowed"])]
+    intervals: bool,
 }
 
 fn read_audio(path: &Path) -> Result<Vec<f32>> {
@@ -114,7 +117,12 @@ fn transcribe_windows(args: &Args, backend: &str, provider: ExecutionProvider) -
                     .last()
                     .map_or(duration, |token| f64::from(token.end))
                     .clamp(begin, duration);
-                segments.push(json!({"start_seconds": offset + begin, "end_seconds": offset + end, "text": text}));
+                let words: Vec<_> = output.tokens.iter().map(|word| {
+                    let start = f64::from(word.start).clamp(0.0, duration);
+                    let end = f64::from(word.end).clamp(start, duration);
+                    json!({"start_seconds": offset + start, "end_seconds": offset + end, "text": word.text})
+                }).collect();
+                segments.push(json!({"start_seconds": offset + begin, "end_seconds": offset + end, "text": text, "words": words}));
             }
         }
         offset += duration;
@@ -228,6 +236,9 @@ fn main() -> Result<()> {
     if args.windowed {
         return transcribe_windows(&args, backend, provider);
     }
+    if args.intervals && !matches!(args.stage, Stage::Diarization) {
+        return Err("--intervals requires the diarization stage".into());
+    }
     let audio = read_audio(&args.audio)?;
     let duration = audio.len() as f64 / f64::from(SAMPLE_RATE);
     let config = ExecutionConfig::new().with_execution_provider(provider);
@@ -244,6 +255,13 @@ fn main() -> Result<()> {
             Engine::Diarization(Box::new(diarizer))
         }
     };
+    if args.intervals {
+        println!(
+            "{}",
+            serde_json::to_string(&engine.run(audio)?.into_json())?
+        );
+        return Ok(());
+    }
     let load_seconds = started.elapsed().as_secs_f64();
     let started = Instant::now();
     let mut output = engine.run(audio.clone())?;

@@ -55,9 +55,18 @@ The recording runs in the foreground. In an interactive terminal, Tapes shows li
 
 Press **S**, **Q**, or **Ctrl+C** to finish recording and start transcription. Press **R** to save the audio and skip transcription, or run `tapes stop` from another terminal to finish with the original recording options. Tapes saves the session under `~/Meetings/`.
 
-During transcription, the dashboard shows the track, backend, and progress through the audio. Press **Q** or **Ctrl+C** to cancel transcription and keep the recording. Use `--no-tui` on `record` or `transcribe` for plain text, or set `NO_COLOR=1` for a dashboard without colors. Tapes uses plain text automatically when output is redirected.
+During transcription, a single progress bar covers all audio tracks. The dashboard identifies the active track and its backend. Speaker detection and export appear as separate stages. Press **Q** or **Ctrl+C** to cancel transcription and keep the recording. Use `--no-tui` on `record` or `transcribe` for plain text, or set `NO_COLOR=1` for a dashboard without colors. Tapes uses plain text automatically when output is redirected.
 
 <img src="docs/images/transcription.png" alt="Tapes transcription dashboard showing progress and hardware usage" width="720">
+
+To label remote speakers, install the optional Nemotron-3 diarization model (about 400 MB).
+
+```sh
+tapes models fetch diarization
+tapes transcribe /path/to/meeting --force
+```
+
+Tapes detects remote speakers locally on the system track once the model is installed. It keeps the microphone labeled `You` and uses anonymous labels such as `Speaker 1` for remote voices. Use `--no-diarization` to skip this step. If the model is missing or fails, the transcript uses the shared `Remote` label and records a warning.
 
 To capture audio without starting transcription automatically, add `--record-only`:
 
