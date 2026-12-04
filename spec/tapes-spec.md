@@ -500,9 +500,9 @@ Candidate dependencies (validate compatibility and licenses in milestone M0; pin
 
 Avoid duplicate incompatible wgpu/Burn versions when using backend adapter types; use the engine's actual adapter API or isolate dependencies. Cargo feature choices are subject to compile/run validation, especially whether one build supports both GPU and CPU runtime selection. A native C/C++ library is acceptable internally if it does not complicate end-user setup.
 
-Release goal: one `tapes` binary for Linux x86-64 with generic baseline CPU instructions and runtime SIMD dispatch where supported; model weights separate. PipeWire bindings normally depend on `libpipewire-0.3` and the platform C runtime; Vulkan may need a loader and driver ICD. Build tools/headers are developer-only dependencies. Do not advertise a fully static binary if these libraries remain dynamic. Use `ldd`/ELF inspection and a clean test machine to document exact runtime dependencies. GPU runtime loading must not break CPU-only execution on systems without a Vulkan loader. If an engine cannot satisfy this, choose a compatible build strategy or explicitly ship a CPU-only fallback artifact; one executable remains the preferred goal, not an unverified claim.
+The first Linux x86-64 archive contains the `tapes` CLI and its companion inference worker. The binaries target the generic x86-64 baseline and use runtime SIMD dispatch where supported. The CLI links to system PipeWire and glibc. Vulkan uses the host loader and driver ICD when available. Model weights are downloaded separately. Build tools and headers are developer-only dependencies. Document the exact ELF dependencies and test the archive on clean systems. CPU inference must work without the Vulkan loader.
 
-Release artifacts: compressed binary archive + SHA-256 + license notices, optionally RPM/deb after validation. `cargo install` is useful for developers but not the primary end-user installation path. Test current Fedora and a supported Ubuntu LTS; expand ARM64 later. Choose project license before public release; MIT or Apache-2.0 are candidates, subject to dependency/model audit. Do not bundle third-party models until redistribution rights are confirmed.
+Release artifacts include a compressed binary archive, its SHA-256 checksum, and dependency notices. GitHub provides a source archive for the matching tag. Tapes source code is licensed under AGPLv3. Dependencies and models keep their own licenses. Validate on Fedora and Ubuntu LTS before release. RPM/deb packaging and ARM64 support are future work.
 
 ## 12. Security and privacy
 
@@ -570,7 +570,7 @@ Background worker, hotplug auto-recovery, FLAC and cleanup policy, Intel/NVIDIA 
 
 ## 15. Open decisions and known risks
 
-- Project license and package-name availability remain open.
+- Package-name availability remains open.
 - Burn/wgpu is the preferred first experiment, not yet selected for production. A single binary with both CPU and Vulkan and no implicit driver requirements must be proven. GGML/ORT are legitimate alternatives.
 - Diarization runtime, exact model versions and licenses are not yet locked. Evaluate overlapping speech and speaker consistency before release.
 - PipeWire clock mapping and Bluetooth routing changes require hardware tests; timestamp metadata availability can vary. Do not claim perfect synchronization or voice identity.

@@ -2,3 +2,4 @@
 /spikes/*/target/
 /.m0/
 /.build/
+/dist/

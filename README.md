@@ -17,19 +17,34 @@ Tapes is a local-first meeting recorder and transcription CLI for Linux desktops
 - **Recoverable recordings:** raw audio is retained so WAV tracks can be rebuilt after an interrupted session.
 - **No account or hosted service:** Tapes runs as a command-line application in your Linux desktop session.
 
-> **Early preview:** Tapes is under active development. The current CLI supports foreground recording and local transcription, but long-call synchronization and speaker identification still need real-meeting validation. Installable Linux releases are not available yet. The commands below show the intended user workflow once Tapes is installed; source build instructions are in [Developers](#developers).
+> **Early preview:** Tapes is under active development. The current CLI supports foreground recording and local transcription. Long-call synchronization and speaker identification are still being validated.
 
 ## Install and get started
 
-Tapes does not have a published Linux installer or release package yet. Once a release is available, install Tapes using the package or binary archive provided for that release, then run `tapes` from your terminal. Until then, building from source is a developer preview; see [Developers](#developers).
+Download the Linux x86-64 archive and its SHA-256 file from [GitHub Releases](https://github.com/clunkymachines/tapes/releases). Keep `tapes` and `spike-inference` in the same directory so Tapes can find its inference worker. If a release archive is unavailable, see [Build from source](#build-from-source).
+
+For version 0.1.0, run the following in the download directory.
+
+```sh
+sha256sum -c tapes-v0.1.0-linux-x86_64.tar.gz.sha256 &&
+  tar -xzf tapes-v0.1.0-linux-x86_64.tar.gz
+./tapes-v0.1.0-linux-x86_64/tapes doctor
+```
+
+To run `tapes` from any directory, install both files into a directory on your `PATH`, such as `~/.local/bin`.
+
+```sh
+install -Dm755 tapes-v0.1.0-linux-x86_64/tapes ~/.local/bin/tapes
+install -Dm755 tapes-v0.1.0-linux-x86_64/spike-inference ~/.local/bin/spike-inference
+```
 
 ### Requirements
 
-- A Linux desktop session running PipeWire and WirePlumber.
+- Linux x86-64 with glibc 2.39 or newer, `libgcc_s.so.1`, and the PipeWire client library `libpipewire-0.3.so.0`.
+- A desktop session running PipeWire and WirePlumber for recording.
 - FFmpeg for audio conversion and transcription.
 - `curl` for the one-time model download.
 - About 2.6 GB of free space for the transcription model, plus space for recordings.
-- A Tapes Linux release installed on your system. Release packages are not available yet.
 
 By default, Tapes tries Vulkan inference and checks that a hardware render device is actually used. If Vulkan setup or inference fails, it retries that track on CPU. Use `--backend cpu` to force CPU, or `--backend vulkan` to require Vulkan without fallback.
 
@@ -123,6 +138,14 @@ Run the ASR benchmark from a developer checkout with `make run benchmark ARGS='/
 
 If PipeWire headers are installed outside standard system paths, use `.build/config.mk` for local build settings. The `.build/` directory is ignored by Git.
 
+### Package a release
+
+`make package` builds an archive and its SHA-256 file in `dist/`. The GitHub Actions workflow builds on Ubuntu 24.04 and checks the archive on clean Ubuntu and Fedora containers. Its publish job runs after those checks pass when a pushed tag matches the Cargo version, for example `v0.1.0`.
+
+Run the workflow manually with `offline_inference` enabled to test model setup and CPU fallback with the network disabled. The model download takes place before the offline test.
+
+The archive links to system libraries and includes the two executables, dependency notices, and a list of ELF runtime dependencies. It leaves GPU drivers to the host and model downloads to `tapes init` and `tapes models fetch diarization`. Local archives use the build host's glibc baseline.
+
 ### Project layout and experiments
 
 - [`spec/tapes-spec.md`](spec/tapes-spec.md) — product and implementation specification.
@@ -140,3 +163,7 @@ cargo build --locked --release --manifest-path spikes/inference/Cargo.toml
 ```
 
 The audio prototype can be exercised on a private synthetic PipeWire graph without opening a physical microphone. See its [reproduction guide](spikes/audio/README.md#reproduce-the-synthetic-capture). Inference benchmark fixtures and detailed results are documented in the [M0 report](docs/m0.md).
+
+## License
+
+Tapes source code is licensed under the [GNU Affero General Public License v3.0](LICENSE). Runtime dependencies and separately downloaded models have their own licenses.

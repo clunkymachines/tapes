@@ -1,0 +1,147 @@
+name: Linux x86-64
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      offline_inference:
+        description: Download the ASR model and test CPU fallback with the network disabled
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73db27697364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential binutils clang cmake libclang-dev libpipewire-0.3-dev pkg-config
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+          rustup override set 1.100.0
+      - name: Check formatting and run Rust tests
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path spikes/audio/Cargo.toml -- --check
+          cargo fmt --manifest-path spikes/inference/Cargo.toml -- --check
+          cargo test --locked
+          cargo test --locked --manifest-path spikes/audio/Cargo.toml
+      - name: Build and package
+        run: make package
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tapes-linux-x86_64
+          path: dist/tapes-v*-linux-x86_64.tar.gz*
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - image: ubuntu:24.04
+            install: apt-get update && apt-get install -y --no-install-recommends libpipewire-0.3-0t64 libgcc-s1 ffmpeg python3 tar gzip pipewire wireplumber dbus-daemon ca-certificates git
+          - image: fedora:45
+            install: dnf install -y pipewire-libs libgcc ffmpeg-free python3 tar gzip pipewire-utils wireplumber dbus-daemon git
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install runtime dependencies
+        run: ${{ matrix.install }}
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73db27697364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tapes-linux-x86_64
+      - name: Check the install on a clean system
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum -c ./*.tar.gz.sha256
+          tar -xzf ./*.tar.gz
+          package=(tapes-v*-linux-x86_64)
+          install -Dm755 "${package[0]}/tapes" /tmp/tapes-install/bin/tapes
+          install -Dm755 "${package[0]}/spike-inference" /tmp/tapes-install/bin/spike-inference
+          unset TAPES_INFERENCE_WORKER
+          export XDG_DATA_HOME=/tmp/tapes-install/data
+          /tmp/tapes-install/bin/tapes --version
+          /tmp/tapes-install/bin/spike-inference --help
+          /tmp/tapes-install/bin/tapes doctor --json | python3 -c '
+          import json, sys
+          doctor = json.load(sys.stdin)
+          assert doctor["ffmpeg"]
+          assert doctor["worker"] == "/tmp/tapes-install/bin/spike-inference"
+          '
+      - name: Record on a private PipeWire graph
+        run: dbus-run-session -- bash scripts/smoke-capture.sh /tmp/tapes-install/bin/tapes
+
+  publish:
+    needs: smoke
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tapes-linux-x86_64
+      - name: Publish tagged GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAPES_TAG: ${{ github.ref_name }}
+        run: |
+          args=(--verify-tag --generate-notes)
+          if [[ $TAPES_TAG == *-* ]]; then args+=(--prerelease); fi
+          gh release create "$TAPES_TAG" ./*.tar.gz ./*.tar.gz.sha256 "${args[@]}"
+
+  offline-inference:
+    if: github.event_name == 'workflow_dispatch' && inputs.offline_inference
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tapes-linux-x86_64
+      - name: Install runtime dependencies and fetch pinned model
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpipewire-0.3-0t64 ffmpeg curl espeak-ng
+          sha256sum -c ./*.tar.gz.sha256
+          tar -xzf ./*.tar.gz
+          package=(tapes-v*-linux-x86_64)
+          install -Dm755 "${package[0]}/tapes" /tmp/tapes-inference/bin/tapes
+          install -Dm755 "${package[0]}/spike-inference" /tmp/tapes-inference/bin/spike-inference
+          /tmp/tapes-inference/bin/tapes init --model-dir /tmp/tapes-inference/model
+          espeak-ng -w /tmp/tapes-inference/speech.wav 'This is a test of offline transcription.'
+      - name: Require CPU fallback and export with no network
+        shell: bash
+        run: |
+          sudo unshare --net -- runuser -u "$(id -un)" -- env \
+            VK_DRIVER_FILES=/dev/null 'CUBECL_WGPU_DEFAULT_DEVICE=IntegratedGpu(99)' \
+            /tmp/tapes-inference/bin/tapes transcribe /tmp/tapes-inference/speech.wav \
+            --offline --no-tui --model-dir /tmp/tapes-inference/model --output /tmp/tapes-inference/result
+          python3 -c '
+          import json, pathlib
+          result = json.loads(pathlib.Path("/tmp/tapes-inference/result/transcript.json").read_text())
+          assert result["segments"]
+          assert all(segment["backend"] == "cpu" for segment in result["segments"])
+          '
